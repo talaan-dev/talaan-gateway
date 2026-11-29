@@ -1,0 +1,73 @@
+# talaan-gateway
+
+Talaan as the login backend for any API gateway.
+
+Part of [Talaan](https://github.com/talaan-dev/talaan), a lightweight LDAPv3 + SCIM directory server with a full
+change history. The gateway sends each request's `Authorization` header (Basic login, or the API token as Bearer)
+to Talaan, and lets the request through when Talaan answers 200.
+
+| Endpoint | For | Policy |
+|---|---|---|
+| `/gateway/auth?group=admins&group=ops&mode=any` | Traefik, nginx, Caddy, APISIX, Kong (forward auth) | groups from the query; `mode=all` needs every group |
+| `/gateway/auth/<original path>` | Envoy, Emissary, Istio `ext_authz` (HTTP) | login only; check `X-Talaan-Groups` in the gateway |
+
+- **200** with `X-Talaan-User`, `X-Talaan-Dn` and `X-Talaan-Groups` (comma-separated group names; direct groups only).
+- **401** with `WWW-Authenticate: Basic`, **403** (not in a required group), **429** with `Retry-After`.
+- Lockout and rate limits are the same as for LDAP binds. Successful logins are cached (default 30 s) and dropped as
+  soon as the user, their password or one of their groups changes.
+- `X-Forwarded-For` is trusted only from `trusted_proxies`, so set it to your gateway's addresses.
+- Gateways that speak LDAP themselves (Kong `ldap-auth`, APISIX `ldap-auth`, nginx-ldap-auth) need none of this:
+  point them at Talaan's LDAP port.
+
+## Examples
+
+Traefik:
+```yaml
+http:
+  middlewares:
+    talaan:
+      forwardAuth:
+        address: "http://talaan:8080/gateway/auth?group=admins"
+        authResponseHeaders: ["X-Talaan-User", "X-Talaan-Groups"]
+```
+
+nginx:
+```nginx
+location = /_auth { internal; proxy_pass http://talaan:8080/gateway/auth?group=admins;
+                    proxy_pass_request_body off; proxy_set_header Content-Length ""; }
+location / { auth_request /_auth; auth_request_set $user $upstream_http_x_talaan_user;
+             proxy_set_header X-User $user; proxy_pass http://app; }
+```
+
+Caddy:
+```caddy
+forward_auth talaan:8080 { uri /gateway/auth?group=admins
+                           copy_headers X-Talaan-User X-Talaan-Groups }
+```
+
+Emissary:
+```yaml
+apiVersion: getambassador.io/v3alpha1
+kind: AuthService
+metadata: { name: talaan }
+spec:
+  auth_service: "talaan:8080"
+  path_prefix: "/gateway/auth"
+  allowed_request_headers: ["authorization"]
+  allowed_authorization_headers: ["x-talaan-user", "x-talaan-groups"]
+```
+
+## Use
+
+```toml
+[dependencies]
+talaan-gateway = { git = "https://github.com/talaan-dev/talaan-gateway", tag = "v0.1.0" }
+```
+
+```rust
+let cache = Arc::new(talaan_gateway::Cache::new(Duration::from_secs(30)));
+// register `cache` as an event sink when building the Directory, then:
+let app = app.merge(talaan_gateway::router(dir, cache, GatewayConfig { trusted_proxies }));
+```
+
+License: Apache-2.0

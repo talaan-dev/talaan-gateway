@@ -1,0 +1,215 @@
+//! Talaan as the login backend for any API gateway, through "forward auth": the gateway
+//! sends each request's `Authorization` header here and lets the request through on 200.
+//!
+//! - `/gateway/auth?group=<group>&mode=all|any` — Traefik ForwardAuth, nginx `auth_request`,
+//!   Caddy `forward_auth`, APISIX and Kong forward-auth: the URL is fixed by the operator, so
+//!   the query carries the policy.
+//! - `/gateway/auth/<anything>` — Envoy, Emissary and Istio `ext_authz` (HTTP), which append
+//!   the original path and query. Authentication only: the query is ignored, so a client can't
+//!   pick its own policy. Check groups in the gateway with `X-Talaan-Groups`.
+//!
+//! 200 carries `X-Talaan-User`, `X-Talaan-Dn` and `X-Talaan-Groups` (comma-separated group
+//! names). Otherwise 401 (with `WWW-Authenticate`), 403, or 429 (with `Retry-After`).
+//! The policy never comes from request headers: some gateways forward every client header.
+
+mod authorize;
+
+pub use authorize::{Cache, Identity, Policy, authorize};
+
+use axum::{
+    Router,
+    extract::{Query, State},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::any,
+};
+use std::net::IpAddr;
+use std::str::FromStr;
+use std::sync::Arc;
+use talaan_core::{Client, DirError, Directory, domain::dn};
+
+/// An address range like `10.0.0.0/8` or `fd00::/8`; a bare address is a single host.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cidr {
+    net: IpAddr,
+    bits: u8,
+}
+
+impl FromStr for Cidr {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("invalid address range {s:?}");
+        let (ip, bits) = s.split_once('/').unwrap_or((s, ""));
+        let net: IpAddr = ip.trim().parse().map_err(|_| bad())?;
+        let max = if net.is_ipv4() { 32 } else { 128 };
+        let bits = match bits.trim() {
+            "" => max,
+            b => b.parse().ok().filter(|b| *b <= max).ok_or_else(bad)?,
+        };
+        Ok(Cidr { net, bits })
+    }
+}
+
+impl Cidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let (a, b, width) = match (self.net, ip.to_canonical()) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => (u32::from(n) as u128, u32::from(i) as u128, 32),
+            (IpAddr::V6(n), IpAddr::V6(i)) => (u128::from(n), u128::from(i), 128),
+            _ => return false,
+        };
+        let shift = width - self.bits as u32;
+        shift >= width || (a >> shift) == (b >> shift)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GatewayConfig {
+    /// Gateways allowed to state the client address in `X-Forwarded-For`. Requests from
+    /// anywhere else are throttled by their own address.
+    pub trusted_proxies: Vec<Cidr>,
+}
+
+struct Gw {
+    dir: Arc<Directory>,
+    cache: Arc<Cache>,
+    cfg: GatewayConfig,
+}
+
+/// Routes to merge into Talaan's HTTP listener. Register the same `cache` as an event sink
+/// of `dir`, so that changed passwords and group removals take effect at once.
+pub fn router(dir: Arc<Directory>, cache: Arc<Cache>, cfg: GatewayConfig) -> Router {
+    let gw = Arc::new(Gw { dir, cache, cfg });
+    Router::new()
+        .route("/gateway/auth", any(with_policy))
+        .route("/gateway/auth/{*rest}", any(auth_only))
+        .with_state(gw)
+}
+
+async fn with_policy(
+    State(gw): State<Arc<Gw>>,
+    q: Result<Query<Vec<(String, String)>>, axum::extract::rejection::QueryRejection>,
+    client: Option<axum::Extension<Client>>,
+    headers: HeaderMap,
+) -> Response {
+    let q = q.map(|Query(q)| q).unwrap_or_default();
+    let policy = Policy {
+        groups: q
+            .iter()
+            .filter(|(k, _)| k == "group")
+            .map(|(_, v)| v.clone())
+            .collect(),
+        require_all: q.iter().any(|(k, v)| k == "mode" && v == "all"),
+    };
+    decide(gw, client, headers, policy).await
+}
+
+async fn auth_only(
+    State(gw): State<Arc<Gw>>,
+    client: Option<axum::Extension<Client>>,
+    headers: HeaderMap,
+) -> Response {
+    decide(gw, client, headers, Policy::default()).await
+}
+
+async fn decide(
+    gw: Arc<Gw>,
+    client: Option<axum::Extension<Client>>,
+    headers: HeaderMap,
+    policy: Policy,
+) -> Response {
+    let mut client = client.map(|c| c.0).unwrap_or_default();
+    client.ip = client_ip(client.ip, &headers, &gw.cfg.trusted_proxies);
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    // Argon2 and storage block, so keep them off the async threads.
+    let r =
+        tokio::task::spawn_blocking(move || authorize(&gw.dir, &gw.cache, &client, &auth, &policy))
+            .await
+            .unwrap_or_else(|e| Err(DirError::Internal(e.to_string())));
+    match r {
+        Ok(id) => allowed(&id),
+        Err(e) => denied(e),
+    }
+}
+
+/// The real client: walk `X-Forwarded-For` from the right while the hop is a trusted proxy.
+fn client_ip(peer: Option<IpAddr>, h: &HeaderMap, trusted: &[Cidr]) -> Option<IpAddr> {
+    let is_trusted = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));
+    let mut ip = peer?;
+    if !is_trusted(ip) {
+        return Some(ip);
+    }
+    let hops: Vec<&str> = h
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .collect();
+    for hop in hops.iter().rev() {
+        match hop.trim().parse::<IpAddr>() {
+            Ok(h) => {
+                ip = h;
+                if !is_trusted(h) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Some(ip)
+}
+
+fn allowed(id: &Identity) -> Response {
+    let names: Vec<String> = id
+        .groups
+        .iter()
+        .filter_map(|g| dn::rdn(g).map(|(_, v)| v))
+        .collect();
+    let mut r = StatusCode::OK.into_response();
+    for (k, v) in [
+        ("x-talaan-user", id.user.clone()),
+        ("x-talaan-dn", id.dn.clone()),
+        ("x-talaan-groups", names.join(",")),
+    ] {
+        // Values with control characters are left out rather than failing the login.
+        if let Ok(v) = HeaderValue::from_bytes(v.as_bytes()) {
+            r.headers_mut().insert(HeaderName::from_static(k), v);
+        }
+    }
+    r
+}
+
+fn denied(e: DirError) -> Response {
+    let (status, text) = match &e {
+        DirError::InvalidCredentials => (StatusCode::UNAUTHORIZED, "login required"),
+        DirError::InsufficientAccess => (StatusCode::FORBIDDEN, "not in a required group"),
+        DirError::Throttled { .. } => (StatusCode::TOO_MANY_REQUESTS, "too many attempts"),
+        DirError::Internal(m) => {
+            tracing::error!(error = %m, "internal error");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+        // A malformed header or login name is a failed login, not a server fault.
+        _ => (StatusCode::UNAUTHORIZED, "login required"),
+    };
+    let mut r = (status, text).into_response();
+    let h = r.headers_mut();
+    match e {
+        DirError::Throttled { retry_ms, .. } => {
+            h.insert(header::RETRY_AFTER, retry_ms.div_ceil(1000).into());
+        }
+        _ if status == StatusCode::UNAUTHORIZED => {
+            h.insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"talaan\""),
+            );
+        }
+        _ => {}
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests;
