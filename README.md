@@ -61,7 +61,7 @@ spec:
 
 ```toml
 [dependencies]
-talaan-gateway = { git = "https://github.com/talaan-dev/talaan-gateway", tag = "v0.1.0" }
+talaan-gateway = { git = "https://github.com/talaan-dev/talaan-gateway", tag = "v0.3.0" }
 ```
 
 ```rust
