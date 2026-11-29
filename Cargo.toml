@@ -3,14 +3,14 @@ name = "talaan-gateway"
 description = "Talaan as the login backend for any API gateway (forward auth)"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.90"
 license = "Apache-2.0"
 repository = "https://github.com/talaan-dev/talaan-gateway"
 readme = "README.md"
 keywords = ["ldap", "directory", "talaan", "gateway", "forward-auth"]
 
 [dependencies]
-talaan-core = { version = "0.3.0", git = "https://github.com/talaan-dev/talaan-core", tag = "v0.2.0" }
+talaan-core = { version = "0.3.0", git = "https://github.com/talaan-dev/talaan-core", tag = "v0.3.0" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
 sha2 = "0.11.2"
 tokio = { version = "1.54.1", features = ["rt"] }
@@ -18,7 +18,7 @@ tracing = "0.1.44"
 
 [dev-dependencies]
 base64 = "0.23.1"
-talaan-store-redb = { version = "0.3.0", git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.2.0" }
+talaan-store-redb = { version = "0.3.0", git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.3.0" }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 tower = { version = "0.5", features = ["util"] }
