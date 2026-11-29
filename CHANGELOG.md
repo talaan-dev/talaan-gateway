@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-11-30
+
+### Changed
+- Depends on talaan-core 0.4.0. With the server's `[schema] nested_groups` on, `?group=` policies also
+  match members of nested groups (core computes `memberOf` transitively).
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
