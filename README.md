@@ -2,6 +2,9 @@
 
 Talaan as the login backend for any API gateway.
 
+**Docs:** [API gateways](https://talaan-dev.github.io/docs/guides/api-gateways.html). Built into the `talaan` server (module `gateway`, off by
+default); this crate is for embedding it in your own axum app.
+
 Part of [Talaan](https://github.com/talaan-dev/talaan), a lightweight LDAPv3 + SCIM directory server with a full
 change history. The gateway sends each request's `Authorization` header (Basic login, or the API token as Bearer)
 to Talaan, and lets the request through when Talaan answers 200.
@@ -11,7 +14,8 @@ to Talaan, and lets the request through when Talaan answers 200.
 | `/gateway/auth?group=admins&group=ops&mode=any` | Traefik, nginx, Caddy, APISIX, Kong (forward auth) | groups from the query; `mode=all` needs every group |
 | `/gateway/auth/<original path>` | Envoy, Emissary, Istio `ext_authz` (HTTP) | login only; check `X-Talaan-Groups` in the gateway |
 
-- **200** with `X-Talaan-User`, `X-Talaan-Dn` and `X-Talaan-Groups` (comma-separated group names; direct groups only).
+- **200** with `X-Talaan-User`, `X-Talaan-Dn` and `X-Talaan-Groups` (comma-separated group names; direct groups, plus groups
+  inside groups when `[schema] nested_groups` is on).
 - **401** with `WWW-Authenticate: Basic`, **403** (not in a required group), **429** with `Retry-After`.
 - Lockout and rate limits are the same as for LDAP binds. Successful logins are cached (default 30 s) and dropped as
   soon as the user, their password or one of their groups changes.
@@ -61,7 +65,7 @@ spec:
 
 ```toml
 [dependencies]
-talaan-gateway = { git = "https://github.com/talaan-dev/talaan-gateway", tag = "v0.3.0" }
+talaan-gateway = "0.4.0"
 ```
 
 ```rust
