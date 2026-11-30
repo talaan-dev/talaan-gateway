@@ -8,13 +8,15 @@
 //!   the original path and query. Authentication only: the query is ignored, so a client can't
 //!   pick its own policy. Check groups in the gateway with `X-Talaan-Groups`.
 //!
-//! 200 carries `X-Talaan-User`, `X-Talaan-Dn` and `X-Talaan-Groups` (comma-separated group
-//! names). Otherwise 401 (with `WWW-Authenticate`), 403, or 429 (with `Retry-After`).
+//! 200 carries `X-Talaan-User`, `X-Talaan-Dn`, `X-Talaan-Group-Dns` (the user's group DNs,
+//! separated by `;`: the authority) and `X-Talaan-Groups` (comma-separated group names, kept for
+//! compatibility: two groups in different branches can share a name, so don't authorize on it).
+//! Otherwise 401 (with `WWW-Authenticate`), 403, or 429 (with `Retry-After`).
 //! The policy never comes from request headers: some gateways forward every client header.
 
 mod authorize;
 
-pub use authorize::{Cache, Identity, Policy, authorize};
+pub use authorize::{Cache, Identity, Policy, authorize, resolve_group};
 
 use axum::{
     Router,
@@ -46,6 +48,19 @@ impl FromStr for Cidr {
             "" => max,
             b => b.parse().ok().filter(|b| *b <= max).ok_or_else(bad)?,
         };
+        // `::ffff:10.0.0.0/104` means 10.0.0.0/8; addresses are compared in their canonical
+        // (IPv4) form, so keep the range in that form too, or it never matches.
+        if let IpAddr::V6(v6) = net
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            if bits < 96 {
+                return Err(bad());
+            }
+            return Ok(Cidr {
+                net: IpAddr::V4(v4),
+                bits: bits - 96,
+            });
+        }
         Ok(Cidr { net, bits })
     }
 }
@@ -173,6 +188,7 @@ fn allowed(id: &Identity) -> Response {
         ("x-talaan-user", id.user.clone()),
         ("x-talaan-dn", id.dn.clone()),
         ("x-talaan-groups", names.join(",")),
+        ("x-talaan-group-dns", id.groups.join(";")),
     ] {
         // Values with control characters are left out rather than failing the login.
         if let Ok(v) = HeaderValue::from_bytes(v.as_bytes()) {

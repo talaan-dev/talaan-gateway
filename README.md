@@ -12,10 +12,16 @@ to Talaan, and lets the request through when Talaan answers 200.
 | Endpoint | For | Policy |
 |---|---|---|
 | `/gateway/auth?group=admins&group=ops&mode=any` | Traefik, nginx, Caddy, APISIX, Kong (forward auth) | groups from the query; `mode=all` needs every group |
-| `/gateway/auth/<original path>` | Envoy, Emissary, Istio `ext_authz` (HTTP) | login only; check `X-Talaan-Groups` in the gateway |
+| `/gateway/auth/<original path>` | Envoy, Emissary, Istio `ext_authz` (HTTP) | login only; check `X-Talaan-Group-Dns` in the gateway |
 
-- **200** with `X-Talaan-User`, `X-Talaan-Dn` and `X-Talaan-Groups` (comma-separated group names; direct groups, plus groups
-  inside groups when `[schema] nested_groups` is on).
+Name groups by DN: `?group=cn=admins,ou=groups,dc=example,dc=org`. A bare name (`?group=admins`) must be the `cn` of
+exactly one group in the directory. If none or several match, it matches nobody and Talaan logs an error, so a user
+who may create groups somewhere can't pass a policy with a look-alike group of the same name.
+
+- **200** with `X-Talaan-User`, `X-Talaan-Dn`, `X-Talaan-Group-Dns` (the user's group DNs separated by `;`: authorize
+  on these) and `X-Talaan-Groups` (comma-separated group names, kept for compatibility; two groups in different
+  branches can share a name, so don't authorize on it). Direct groups, plus groups inside groups when
+  `[schema] nested_groups` is on.
 - **401** with `WWW-Authenticate: Basic`, **403** (not in a required group), **429** with `Retry-After`.
 - Lockout and rate limits are the same as for LDAP binds. Successful logins are cached (default 30 s) and dropped as
   soon as the user, their password or one of their groups changes.
@@ -65,7 +71,7 @@ spec:
 
 ```toml
 [dependencies]
-talaan-gateway = "0.4.0"
+talaan-gateway = "0.5.1"
 ```
 
 ```rust

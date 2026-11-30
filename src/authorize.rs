@@ -10,7 +10,10 @@ use talaan_core::{
 };
 
 /// Which groups a request needs. Empty `groups`: any authenticated user passes.
-/// A group is a DN (`cn=admins,ou=groups,dc=example,dc=org`) or just its RDN value (`admins`).
+/// A group is a DN (`cn=admins,ou=groups,dc=example,dc=org`, preferred) or a bare name
+/// (`admins`). A bare name must be the `cn` of exactly one group in the directory; when none or
+/// several match, it matches nobody (and an error is logged), so a user who may create groups
+/// somewhere can't pass by making another group with the same name.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Policy {
     pub groups: Vec<String>,
@@ -19,19 +22,53 @@ pub struct Policy {
 }
 
 impl Policy {
-    fn admits(&self, member_of: &[String]) -> bool {
-        let has = |want: &String| {
-            member_of.iter().any(|g| match dn::normalize(want) {
-                Ok(w) if want.contains('=') => w == *g,
-                _ => dn::rdn(g).is_some_and(|(_, v)| v.eq_ignore_ascii_case(want)),
-            })
-        };
-        if self.groups.is_empty() {
+    /// Whether `member_of` (normalised group DNs) satisfies the policy, given each policy group
+    /// resolved to a DN ([`resolve_group`]; `None`: it matches nobody). Only DNs are compared.
+    fn admits(&self, wanted: &[Option<String>], member_of: &[String]) -> bool {
+        let has = |w: &Option<String>| w.as_ref().is_some_and(|w| member_of.contains(w));
+        if wanted.is_empty() {
             true
         } else if self.require_all {
-            self.groups.iter().all(has)
+            wanted.iter().all(has)
         } else {
-            self.groups.iter().any(has)
+            wanted.iter().any(has)
+        }
+    }
+}
+
+/// A policy group as a normalised DN: a DN as given, or a bare name looked up as the `cn` of a
+/// group (groupOfNames, groupOfUniqueNames, posixGroup). Refused unless exactly one matches.
+pub fn resolve_group(dir: &Directory, want: &str) -> Result<String, DirError> {
+    if want.contains('=') {
+        return dn::normalize(want).map_err(|_| {
+            tracing::error!(group = %want, "gateway policy: not a valid group DN");
+            DirError::InsufficientAccess
+        });
+    }
+    let reader = Principal::Admin("cn=gateway".into());
+    let is_group = Filter::Or(
+        ["groupOfNames", "groupOfUniqueNames", "posixGroup"]
+            .iter()
+            .map(|c| Filter::Equal("objectClass".into(), (*c).into()))
+            .collect(),
+    );
+    let filter = Filter::And(vec![is_group, Filter::Equal("cn".into(), want.into())]);
+    let mut found = Vec::new();
+    for base in dir.suffixes() {
+        for e in dir.search(&reader, base, Scope::Sub, &filter, &["cn".into()], None)? {
+            found.push(dn::normalize(&e.dn)?);
+        }
+    }
+    match found.as_slice() {
+        [one] => Ok(one.clone()),
+        _ => {
+            tracing::error!(
+                group = %want,
+                matches = found.len(),
+                "gateway policy: a bare group name must match exactly one group; use its DN \
+                 (e.g. ?group=cn=admins,ou=groups,dc=example,dc=org)"
+            );
+            Err(DirError::InsufficientAccess)
         }
     }
 }
@@ -138,7 +175,13 @@ pub fn authorize(
             groups: vec![],
         },
     };
-    if !policy.admits(&id.groups) {
+    // A name that resolves to no single group matches nobody (resolve_group logs why).
+    let wanted: Vec<Option<String>> = policy
+        .groups
+        .iter()
+        .map(|g| resolve_group(dir, g).ok())
+        .collect();
+    if !policy.admits(&wanted, &id.groups) {
         return Err(DirError::InsufficientAccess);
     }
     cache.put(key, id.clone());
