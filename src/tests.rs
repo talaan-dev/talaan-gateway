@@ -155,6 +155,15 @@ fn cidr_and_forwarded_for() {
             .contains("2001:db8::1".parse().unwrap())
     );
     assert!("10.0.0.0/33".parse::<Cidr>().is_err());
+    // An IPv4-mapped IPv6 range means the IPv4 range (it used to match nothing).
+    let mapped: Cidr = "::ffff:10.0.0.0/104".parse().unwrap();
+    assert_eq!(mapped, lan);
+    assert!(mapped.contains("10.9.9.9".parse().unwrap()));
+    assert!(mapped.contains("::ffff:10.9.9.9".parse().unwrap()));
+    assert!(
+        "::ffff:10.0.0.0/64".parse::<Cidr>().is_err(),
+        "wider than IPv4 space"
+    );
 
     let mut h = HeaderMap::new();
     h.insert(
@@ -189,6 +198,7 @@ async fn http_adapter() {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()["x-talaan-user"], "alice");
     assert_eq!(r.headers()["x-talaan-groups"], "admins");
+    assert_eq!(r.headers()["x-talaan-group-dns"], ADMINS);
     assert_eq!(r.headers()["x-talaan-dn"], ALICE);
 
     let r = call(&w, "/gateway/auth?group=ops", Some(&ok)).await;
@@ -209,4 +219,55 @@ async fn http_adapter() {
         last = call(&w, "/gateway/auth", Some(&bad)).await.status();
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Found by Patrick: a bare group name matched any group with that name anywhere, so a user who
+/// may create groups in some branch could pass a policy meant for the real group.
+#[test]
+fn a_look_alike_group_elsewhere_does_not_pass_a_policy() {
+    let w = world(Duration::from_secs(60));
+    let c = Client::default();
+    let root = Principal::Admin("cn=test".into());
+    // Mallory may add entries under ou=projects and makes her own "admins" there.
+    let mallory = "uid=mallory,ou=people,dc=example,dc=org";
+    for e in [
+        Entry::new(mallory)
+            .with("objectClass", &["top", "inetOrgPerson"])
+            .with("uid", &["mallory"])
+            .with("cn", &["Mallory"])
+            .with("sn", &["M"])
+            .with("userPassword", &["mallory-pw"]),
+        Entry::new("ou=projects,dc=example,dc=org")
+            .with("objectClass", &["top", "organizationalUnit"])
+            .with("ou", &["projects"]),
+        Entry::new("cn=admins,ou=projects,dc=example,dc=org")
+            .with("objectClass", &["top", "groupOfNames"])
+            .with("cn", &["admins"])
+            .with("member", &[mallory]),
+    ] {
+        w.dir.add(&root, e).unwrap();
+    }
+    let m = basic("mallory", "mallory-pw");
+    let a = basic("alice", "secret");
+    // The bare name now matches two groups: it matches nobody (fail closed), so neither passes.
+    for who in [&m, &a] {
+        assert_eq!(
+            authorize(&w.dir, &w.cache, &c, who, &policy(&["admins"], false)),
+            Err(DirError::InsufficientAccess)
+        );
+    }
+    // The real group by DN: alice passes, mallory (in the look-alike) does not.
+    assert!(authorize(&w.dir, &w.cache, &c, &a, &policy(&[ADMINS], false)).is_ok());
+    assert_eq!(
+        authorize(&w.dir, &w.cache, &c, &m, &policy(&[ADMINS], false)),
+        Err(DirError::InsufficientAccess)
+    );
+    // A bare name that matches nothing: refused.
+    assert_eq!(
+        authorize(&w.dir, &w.cache, &c, &a, &policy(&["no-such-group"], false)),
+        Err(DirError::InsufficientAccess)
+    );
+    // Resolution: exactly one, as a normalised DN.
+    assert_eq!(resolve_group(&w.dir, ADMINS).unwrap(), ADMINS);
+    assert!(resolve_group(&w.dir, "admins").is_err());
 }
