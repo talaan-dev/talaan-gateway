@@ -4,14 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.5.1] - Unreleased
+## [0.5.1] - 2026-12-01
+
+Versioned with Talaan 0.5.1; there is no 0.5.0.
 
 ### Security
 - **A bare group name in a policy matched any group with that name, anywhere** (found by Patrick). With
   `?group=admins`, a user allowed to create entries in some branch could create `cn=admins` there, add
   themselves, and pass a policy meant for `cn=admins,ou=groups,…`. Now policies compare DNs only. A bare name is
   looked up as the `cn` of a group (groupOfNames, groupOfUniqueNames, posixGroup) and must match exactly one; when none
-  or several do, it matches nobody and an error is logged naming the policy group. Use DNs in policies.
+  or several do, it matches nobody and an error is logged naming the policy group. Use DNs in policies. A bare name
+  is looked up on each request, so a misconfigured one logs an error on every request: check the log after
+  deploying a policy.
 - **`X-Talaan-Group-Dns`**: the user's group DNs (separated by `;`), the header to authorize on in the gateway.
   `X-Talaan-Groups` (names) stays for compatibility but can't tell two groups with the same name apart.
 
@@ -21,6 +25,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - talaan-core and talaan-store-redb come from crates.io by version (core 0.4.3), not git tags, like the server.
+- `sha2` 0.11.2 → 0.11.3 in Cargo.lock (patch release, picked up when the lock was regenerated).
 - README: `talaan-gateway = "0.5.1"`, policies by DN, the new header.
 
 ## [0.4.0] - 2026-11-30
