@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-04
+
+### Added
+- **Must change at next login** (talaan-core 0.4.11, when the server enforces it; Talaan 0.6.0 does by default): a
+  user whose password was reset with "ask for a new password at the next login" no longer passes forward-auth until
+  they've changed it. The answer is 403 with `X-Talaan-Reason: password-change-required` (and no `X-Talaan-*`
+  identity), or, with `GatewayConfig::change_password_url` set, a 303 to that URL (e.g. the web UI's
+  `/ui/change-password`). It's checked on every request, outside the decision cache, so the user's own change ends
+  it at once. `allow_pending_password_change` lets such users through for apps that can't send them anywhere.
+  Without enforcement, nothing changes (`pwdReset` stays an ordinary attribute).
+
+### Changed
+- **Breaking:** `GatewayConfig` has two new fields; build it with `..Default::default()`.
+- talaan-core 0.4.11.
+
 ## [0.5.1] - 2026-12-01
 
 Versioned with Talaan 0.5.1; there is no 0.5.0.

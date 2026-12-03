@@ -71,13 +71,18 @@ spec:
 
 ```toml
 [dependencies]
-talaan-gateway = "0.5.1"
+talaan-gateway = "0.6.0"
 ```
 
 ```rust
 let cache = Arc::new(talaan_gateway::Cache::new(Duration::from_secs(30)));
 // register `cache` as an event sink when building the Directory, then:
-let app = app.merge(talaan_gateway::router(dir, cache, GatewayConfig { trusted_proxies }));
+let app = app.merge(talaan_gateway::router(dir, cache, GatewayConfig {
+    trusted_proxies,
+    // Must change at next login: send such users to the web UI's form (unset: a 403).
+    change_password_url: Some("https://id.example.org/ui/change-password".into()),
+    ..Default::default()
+}));
 ```
 
 License: Apache-2.0
