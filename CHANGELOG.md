@@ -11,10 +11,11 @@ All notable changes to this project are documented here. The format follows
   user whose password was reset with "ask for a new password at the next login" no longer passes forward-auth until
   they've changed it. The answer is 403 with `X-Talaan-Reason: password-change-required` (and no `X-Talaan-*`
   identity), or, with `GatewayConfig::change_password_url` set, a 303 to that URL (e.g. the web UI's
-  `/ui/change-password`; Traefik and Caddy pass it through, but nginx `auth_request` turns it into a 500: with nginx,
-  leave it unset and map the 403 with `error_page`, see the README). It's checked on every request, outside the decision cache, so the user's own change ends
-  it at once. `allow_pending_password_change` lets such users through for apps that can't send them anywhere.
-  Without enforcement, nothing changes (`pwdReset` stays an ordinary attribute).
+  `/ui/change-password`; Traefik and Caddy pass it through, but nginx `auth_request` turns it into a 500: with
+  nginx, leave it unset and redirect only the 403s carrying that reason; see the README). It's checked on every
+  request, outside the decision cache, so the user's own change ends it at once. `allow_pending_password_change`
+  lets such users through for apps that can't send them anywhere. Without enforcement, nothing changes (`pwdReset`
+  stays an ordinary attribute).
 
 ### Changed
 - **Breaking:** `GatewayConfig` has two new fields; build it with `..Default::default()`.

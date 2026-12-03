@@ -86,8 +86,20 @@ let app = app.merge(talaan_gateway::router(dir, cache, GatewayConfig {
 ```
 
 The 303 reaches the user with Traefik `forwardAuth` and Caddy `forward_auth`, which pass the auth answer through.
-nginx `auth_request` accepts only 2xx, 401 and 403 from the auth endpoint and turns anything else into a 500: with
-nginx, leave `change_password_url` unset and map the 403, e.g. `error_page 403 =303 https://id.example.org/ui/change-password;`
-(or check `X-Talaan-Reason: password-change-required` first).
+nginx `auth_request` accepts only 2xx, 401 and 403 from the auth endpoint and turns anything else into a 500. With
+nginx, leave `change_password_url` unset and redirect only the 403s that carry `X-Talaan-Reason:
+password-change-required` (a 403 for a missing group must stay a 403):
+
+```nginx
+location / {
+    auth_request /_auth;
+    auth_request_set $talaan_reason $upstream_http_x_talaan_reason;
+    error_page 403 = @talaan_denied;
+}
+location @talaan_denied {
+    if ($talaan_reason = "password-change-required") { return 303 https://id.example.org/ui/change-password; }
+    return 403;
+}
+```
 
 License: Apache-2.0
