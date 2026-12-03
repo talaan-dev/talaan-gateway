@@ -11,7 +11,9 @@
 //! 200 carries `X-Talaan-User`, `X-Talaan-Dn`, `X-Talaan-Group-Dns` (the user's group DNs,
 //! separated by `;`: the authority) and `X-Talaan-Groups` (comma-separated group names, kept for
 //! compatibility: two groups in different branches can share a name, so don't authorize on it).
-//! Otherwise 401 (with `WWW-Authenticate`), 403, or 429 (with `Retry-After`).
+//! Otherwise 401 (with `WWW-Authenticate`), 403, or 429 (with `Retry-After`). A user whose
+//! password must change at the next login (talaan-core 0.4.11, when the server enforces it) gets
+//! 403 with `X-Talaan-Reason: password-change-required`, or a 303 to `change_password_url`.
 //! The policy never comes from request headers: some gateways forward every client header.
 
 mod authorize;
@@ -82,6 +84,12 @@ pub struct GatewayConfig {
     /// Gateways allowed to state the client address in `X-Forwarded-For`. Requests from
     /// anywhere else are throttled by their own address.
     pub trusted_proxies: Vec<Cidr>,
+    /// Where to send a user whose password must change at the next login (a 303 with
+    /// `Location`, e.g. the web UI's change form). Unset: a 403.
+    pub change_password_url: Option<String>,
+    /// Let users with a pending password change through anyway (for apps that can't send them
+    /// anywhere to change it). Default: refused, whenever the server enforces must-change.
+    pub allow_pending_password_change: bool,
 }
 
 struct Gw {
@@ -140,12 +148,19 @@ async fn decide(
         .unwrap_or("")
         .to_string();
     // Argon2 and storage block, so keep them off the async threads.
-    let r =
-        tokio::task::spawn_blocking(move || authorize(&gw.dir, &gw.cache, &client, &auth, &policy))
-            .await
-            .unwrap_or_else(|e| Err(DirError::Internal(e.to_string())));
+    let g = gw.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let id = authorize(&g.dir, &g.cache, &client, &auth, &policy)?;
+        // Checked on every request, outside the cache: the user's own change ends it at once.
+        // must_change_password is false whenever the server doesn't enforce it.
+        let pending = !g.cfg.allow_pending_password_change && g.dir.must_change_password(&id.dn);
+        Ok((id, pending))
+    })
+    .await
+    .unwrap_or_else(|e| Err(DirError::Internal(e.to_string())));
     match r {
-        Ok(id) => allowed(&id),
+        Ok((_, true)) => must_change_first(gw.cfg.change_password_url.as_deref()),
+        Ok((id, false)) => allowed(&id),
         Err(e) => denied(e),
     }
 }
@@ -195,6 +210,23 @@ fn allowed(id: &Identity) -> Response {
             r.headers_mut().insert(HeaderName::from_static(k), v);
         }
     }
+    r
+}
+
+/// A must-change user: to the change form when one is configured, else refused.
+fn must_change_first(url: Option<&str>) -> Response {
+    let mut r = match url.and_then(|u| HeaderValue::from_str(u).ok()) {
+        Some(to) => {
+            let mut r = StatusCode::SEE_OTHER.into_response();
+            r.headers_mut().insert(header::LOCATION, to);
+            r
+        }
+        None => (StatusCode::FORBIDDEN, "change your password first").into_response(),
+    };
+    r.headers_mut().insert(
+        HeaderName::from_static("x-talaan-reason"),
+        HeaderValue::from_static("password-change-required"),
+    );
     r
 }
 

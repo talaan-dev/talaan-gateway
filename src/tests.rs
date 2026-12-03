@@ -16,6 +16,11 @@ struct World {
 }
 
 fn world(ttl: Duration) -> World {
+    world_enforced(ttl, false)
+}
+
+/// `enforce`: must change at next login enforced (talaan-core 0.4.11).
+fn world_enforced(ttl: Duration, enforce: bool) -> World {
     let tmp = tempfile::tempdir().unwrap();
     let store = talaan_store_redb::RedbStore::open(&tmp.path().join("t.redb")).unwrap();
     let cache = Arc::new(Cache::new(ttl));
@@ -26,7 +31,8 @@ fn world(ttl: Duration) -> World {
         "cn=admin,dc=example,dc=org",
         "adminpw",
     )
-    .unwrap();
+    .unwrap()
+    .with_enforce_must_change(enforce);
     dir.bootstrap(&[SUFFIX.to_string()]).unwrap();
     let root = Principal::Admin("cn=test".into());
     dir.add(
@@ -181,7 +187,11 @@ fn cidr_and_forwarded_for() {
 }
 
 async fn call(w: &World, uri: &str, auth: Option<&str>) -> Response {
-    let app = router(w.dir.clone(), w.cache.clone(), GatewayConfig::default());
+    call_with(w, GatewayConfig::default(), uri, auth).await
+}
+
+async fn call_with(w: &World, cfg: GatewayConfig, uri: &str, auth: Option<&str>) -> Response {
+    let app = router(w.dir.clone(), w.cache.clone(), cfg);
     let mut req = Request::builder().uri(uri);
     if let Some(a) = auth {
         req = req.header(header::AUTHORIZATION, a);
@@ -270,4 +280,86 @@ fn a_look_alike_group_elsewhere_does_not_pass_a_policy() {
     // Resolution: exactly one, as a normalised DN.
     assert_eq!(resolve_group(&w.dir, ADMINS).unwrap(), ADMINS);
     assert!(resolve_group(&w.dir, "admins").is_err());
+}
+
+/// Must change at next login: refused (403 + X-Talaan-Reason), or sent to the change form; never
+/// held in the cache; ended by the user's own change; nothing at all when not enforced.
+#[tokio::test]
+async fn a_pending_password_change_is_refused_or_redirected() {
+    let w = world_enforced(Duration::from_secs(60), true);
+    let admin = Principal::Admin("cn=test".into());
+    w.dir
+        .reset_password(&admin, ALICE, Some("Alice-reset-pw-1"), true)
+        .unwrap();
+    let reset = basic("alice", "Alice-reset-pw-1");
+
+    let r = call(&w, "/gateway/auth?group=admins", Some(&reset)).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r.headers()["x-talaan-reason"], "password-change-required");
+    assert!(
+        !r.headers().contains_key("x-talaan-user"),
+        "no identity for the app"
+    );
+
+    let to_form = GatewayConfig {
+        change_password_url: Some("https://id.example/ui/change-password".into()),
+        ..Default::default()
+    };
+    let r = call_with(&w, to_form, "/gateway/auth/app", Some(&reset)).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        r.headers()[header::LOCATION],
+        "https://id.example/ui/change-password"
+    );
+    assert_eq!(r.headers()["x-talaan-reason"], "password-change-required");
+
+    let lenient = GatewayConfig {
+        allow_pending_password_change: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        call_with(&w, lenient, "/gateway/auth", Some(&reset))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Her own change ends it at once, with no cache to wait out.
+    let c = Client::default();
+    let p = w.dir.bind(&c, ALICE, "Alice-reset-pw-1").unwrap();
+    w.dir
+        .password_modify(
+            &c,
+            &p,
+            None,
+            Some("Alice-reset-pw-1"),
+            Some("Alices-own-pw-2"),
+        )
+        .unwrap();
+    let r = call(
+        &w,
+        "/gateway/auth?group=admins",
+        Some(&basic("alice", "Alices-own-pw-2")),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // A server that doesn't enforce it: pwdReset is an ordinary attribute, nothing is refused.
+    let off = world_enforced(Duration::ZERO, false);
+    off.dir
+        .modify(
+            &admin,
+            ALICE,
+            &[Modification::Replace(
+                "pwdReset".into(),
+                vec!["TRUE".into()],
+            )],
+        )
+        .unwrap();
+    assert_eq!(
+        call(&off, "/gateway/auth", Some(&basic("alice", "secret")))
+            .await
+            .status(),
+        StatusCode::OK
+    );
 }
