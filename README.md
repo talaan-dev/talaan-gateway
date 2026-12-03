@@ -71,7 +71,7 @@ spec:
 
 ```toml
 [dependencies]
-talaan-gateway = "0.6.0"
+talaan-gateway = "0.6"
 ```
 
 ```rust
