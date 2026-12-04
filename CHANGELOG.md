@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-05
+
 ### Added
 - `GatewayConfig::group_dns_header` (`GroupDnsHeader`, `#[non_exhaustive]`): how `X-Talaan-Group-Dns` lists the
   user's group DNs. `Semicolon` (the default, unchanged: one header, DNs joined by `;`), `Json` (one header holding a

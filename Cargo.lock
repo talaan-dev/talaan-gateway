@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "talaan-gateway"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "base64",
