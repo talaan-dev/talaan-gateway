@@ -790,8 +790,8 @@ fn json_strings_are_escaped() {
     );
 }
 
-/// A value HeaderValue refuses (a control character) is left out of each form. Repeated still
-/// emits one empty header, so a client's copy is replaced; Semicolon keeps its old behaviour.
+/// A value HeaderValue refuses (a control character) is left out of each form, and each form still
+/// emits a header, so a client's copy is replaced.
 #[test]
 fn group_dns_values_leave_out_what_a_header_cannot_carry() {
     let bad = "cn=a\u{1}b,dc=x".to_string();
@@ -814,7 +814,22 @@ fn group_dns_values_leave_out_what_a_header_cannot_carry() {
         vec![good.clone()],
         "a bad DN is dropped, the good one kept"
     );
-    assert!(group_dns_values(std::slice::from_ref(&bad), GroupDnsHeader::Semicolon).is_empty());
+    assert_eq!(
+        text(group_dns_values(
+            std::slice::from_ref(&bad),
+            GroupDnsHeader::Semicolon
+        )),
+        vec![""],
+        "semicolon still sends the header, empty"
+    );
+    assert_eq!(
+        text(group_dns_values(
+            &[good.clone(), bad.clone(), good.clone()],
+            GroupDnsHeader::Semicolon
+        )),
+        vec![format!("{good};{good}")],
+        "semicolon drops only the bad DN"
+    );
     assert_eq!(
         text(group_dns_values(&[bad], GroupDnsHeader::Json)),
         vec![r#"["cn=a\u0001b,dc=x"]"#],
@@ -848,5 +863,26 @@ fn json_strings_round_trip_through_a_json_parser() {
     for s in tricky {
         let parsed: String = serde_json::from_str(&json_string(s)).unwrap();
         assert_eq!(parsed, s, "round trip of {s:?}");
+    }
+}
+
+/// A control character in the user, DN or a group sends that header empty instead of leaving it
+/// out, so a proxy that copies the response headers still replaces the client's copy.
+#[test]
+fn allowed_sends_every_header_even_with_a_control_character() {
+    let id = crate::authorize::Identity {
+        dn: "uid=a\u{1}b,dc=x".into(),
+        user: "a\u{1}b".into(),
+        groups: vec!["cn=a\u{1}b,dc=x".into()],
+    };
+    let r = allowed(&id, GroupDnsHeader::Semicolon);
+    for k in [
+        "x-talaan-user",
+        "x-talaan-dn",
+        "x-talaan-groups",
+        "x-talaan-group-dns",
+    ] {
+        assert_eq!(r.headers().get_all(k).iter().count(), 1, "{k}");
+        assert_eq!(r.headers()[k], "", "{k}");
     }
 }

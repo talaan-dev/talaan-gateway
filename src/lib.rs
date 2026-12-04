@@ -223,10 +223,10 @@ fn allowed(id: &Identity, form: GroupDnsHeader) -> Response {
         ("x-talaan-groups", names.join(",")),
     ];
     for (k, v) in fixed {
-        // Values with control characters are left out rather than failing the login.
-        if let Ok(v) = HeaderValue::from_bytes(v.as_bytes()) {
-            r.headers_mut().append(HeaderName::from_static(k), v);
-        }
+        // A value with a control character is sent empty rather than failing the login; always
+        // sending the header means a proxy replaces any copy the client sent.
+        let v = HeaderValue::from_bytes(v.as_bytes()).unwrap_or(HeaderValue::from_static(""));
+        r.headers_mut().append(HeaderName::from_static(k), v);
     }
     for v in group_dns_values(&id.groups, form) {
         r.headers_mut()
@@ -235,12 +235,22 @@ fn allowed(id: &Identity, form: GroupDnsHeader) -> Response {
     r
 }
 
-/// The `X-Talaan-Group-Dns` values for a form. A value HeaderValue rejects (a control character)
-/// is left out; `Repeated` then still emits one empty header, so a client's copy is replaced.
+/// The `X-Talaan-Group-Dns` values for a form. A DN HeaderValue rejects (a control character) is
+/// left out, the others kept; every form emits at least one header, so a client's copy is replaced.
 fn group_dns_values(groups: &[String], form: GroupDnsHeader) -> Vec<HeaderValue> {
     let value = |v: String| HeaderValue::from_bytes(v.as_bytes()).ok();
     match form {
-        GroupDnsHeader::Semicolon => value(groups.join(";")).into_iter().collect(),
+        GroupDnsHeader::Semicolon => vec![
+            value(
+                groups
+                    .iter()
+                    .filter(|g| HeaderValue::from_bytes(g.as_bytes()).is_ok())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            )
+            .expect("joined from valid header values"),
+        ],
         GroupDnsHeader::Json => value(format!(
             "[{}]",
             groups
