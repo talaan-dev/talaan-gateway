@@ -18,8 +18,9 @@ Name groups by DN: `?group=cn=admins,ou=groups,dc=example,dc=org`. A bare name (
 exactly one group in the directory. If none match, it matches nobody and Talaan logs an error; if several do, it
 matches nobody and Talaan logs a warning (with the count, not the DNs), so a user who may create groups somewhere
 can't pass a policy with a look-alike group of the same name. The warning is logged when a name is looked up rather
-than served from the cache: normally once per cache TTL per name, and also after an eviction, after an event that
-lands during a lookup, and on every lookup of a name longer than 255 bytes. A bare name's result is cached for the
+than served from the cache: normally once per cache TTL per name, and also after any event that drops it from the cache (a group change
+clears them all; a user or other non-group event clears names that matched nobody), after an eviction, after an
+event that lands during a lookup, and on every lookup of a name longer than 255 bytes. A bare name's result is cached for the
 cache TTL (at most 1,024 names; the one expiring soonest is dropped when full). The cache is dropped when a group is
 added, changed, deleted or renamed; a user or other non-group event drops names that matched nobody; and a name is
 dropped when an event names the DN it resolved to.
