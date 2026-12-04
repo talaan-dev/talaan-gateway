@@ -211,10 +211,19 @@ fn client_ip(peer: Option<IpAddr>, h: &HeaderMap, trusted: &[Cidr]) -> Option<Ip
 }
 
 fn allowed(id: &Identity, form: GroupDnsHeader) -> Response {
+    let ok = |v: &str| HeaderValue::from_bytes(v.as_bytes()).is_ok();
+    // Who the person is must reach the proxy as is: refuse rather than send it empty or leave it
+    // out (a proxy might keep the client's copy).
+    if !ok(&id.user) || !ok(&id.dn) {
+        tracing::warn!(dn = ?id.dn, "gateway: the user or DN has a control character; refused");
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // A group name a header can't carry is left out; the header is always sent.
     let names: Vec<String> = id
         .groups
         .iter()
         .filter_map(|g| dn::rdn(g).map(|(_, v)| v))
+        .filter(|v| ok(v))
         .collect();
     let mut r = StatusCode::OK.into_response();
     let fixed = [
@@ -223,9 +232,7 @@ fn allowed(id: &Identity, form: GroupDnsHeader) -> Response {
         ("x-talaan-groups", names.join(",")),
     ];
     for (k, v) in fixed {
-        // A value with a control character is sent empty rather than failing the login; always
-        // sending the header means a proxy replaces any copy the client sent.
-        let v = HeaderValue::from_bytes(v.as_bytes()).unwrap_or(HeaderValue::from_static(""));
+        let v = HeaderValue::from_bytes(v.as_bytes()).expect("checked above");
         r.headers_mut().append(HeaderName::from_static(k), v);
     }
     for v in group_dns_values(&id.groups, form) {
@@ -280,7 +287,10 @@ fn json_string(s: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // DEL is valid in JSON but not in a header value, so it is escaped too.
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }

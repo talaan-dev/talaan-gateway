@@ -785,8 +785,8 @@ fn json_strings_are_escaped() {
     assert_eq!(json_string("café"), "\"café\"", "non-ASCII is kept as is");
     assert_eq!(
         json_string("a\u{7f}b"),
-        "\"a\u{7f}b\"",
-        "DEL is not a control character in JSON"
+        r#""a\u007fb""#,
+        "DEL is escaped: valid JSON, and a header value can't carry it"
     );
 }
 
@@ -866,23 +866,38 @@ fn json_strings_round_trip_through_a_json_parser() {
     }
 }
 
-/// A control character in the user, DN or a group sends that header empty instead of leaving it
-/// out, so a proxy that copies the response headers still replaces the client's copy.
+/// A control character in the user or DN refuses (403) rather than sending a 200 without them; a
+/// bad group (a control character or DEL) is left out of each header, and every header is sent.
 #[test]
-fn allowed_sends_every_header_even_with_a_control_character() {
-    let id = crate::authorize::Identity {
-        dn: "uid=a\u{1}b,dc=x".into(),
-        user: "a\u{1}b".into(),
-        groups: vec!["cn=a\u{1}b,dc=x".into()],
+fn allowed_with_a_control_character() {
+    use crate::authorize::Identity;
+    let id = |user: &str, dn: &str, groups: &[&str]| Identity {
+        user: user.into(),
+        dn: dn.into(),
+        groups: groups.iter().map(|g| g.to_string()).collect(),
     };
-    let r = allowed(&id, GroupDnsHeader::Semicolon);
-    for k in [
-        "x-talaan-user",
-        "x-talaan-dn",
-        "x-talaan-groups",
-        "x-talaan-group-dns",
+    for bad in [
+        id("a\u{1}b", "uid=ab,dc=x", &[]),
+        id("ab", "uid=a\u{7f}b,dc=x", &[]),
     ] {
-        assert_eq!(r.headers().get_all(k).iter().count(), 1, "{k}");
-        assert_eq!(r.headers()[k], "", "{k}");
+        assert_eq!(
+            allowed(&bad, GroupDnsHeader::Semicolon).status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let groups = ["cn=a\u{1}b,dc=x", "cn=c\u{7f}d,dc=x", "cn=ops,dc=x"];
+    for (form, dns) in [
+        (GroupDnsHeader::Semicolon, "cn=ops,dc=x"),
+        (
+            GroupDnsHeader::Json,
+            r#"["cn=a\u0001b,dc=x","cn=c\u007fd,dc=x","cn=ops,dc=x"]"#,
+        ),
+    ] {
+        let r = allowed(&id("ab", "uid=ab,dc=x", &groups), form);
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["x-talaan-user"], "ab");
+        assert_eq!(r.headers()["x-talaan-groups"], "ops");
+        assert_eq!(r.headers().get_all("x-talaan-group-dns").iter().count(), 1);
+        assert_eq!(r.headers()["x-talaan-group-dns"], dns);
     }
 }
