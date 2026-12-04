@@ -17,19 +17,22 @@ to Talaan, and lets the request through when Talaan answers 200.
 Name groups by DN: `?group=cn=admins,ou=groups,dc=example,dc=org`. A bare name (`?group=admins`) must be the `cn` of
 exactly one group in the directory. If none match, it matches nobody and Talaan logs an error; if several do, it
 matches nobody and Talaan logs a warning (with the count, not the DNs), so a user who may create groups somewhere
-can't pass a policy with a look-alike group of the same name. A bare name's result is cached for the cache TTL and
-dropped when a group changes or is renamed.
+can't pass a policy with a look-alike group of the same name. The warning is logged on each lookup that isn't cached,
+i.e. at most once per cache TTL per name; names longer than 255 bytes are never cached, so they are logged on every
+lookup. A bare name's result is cached for the cache TTL (at most 1,024 names; the one expiring soonest is dropped
+when full) and dropped when a group changes or is renamed.
 
 - **200** with `X-Talaan-User`, `X-Talaan-Dn`, `X-Talaan-Group-Dns` (the user's group DNs: authorize on these) and
   `X-Talaan-Groups` (comma-separated group names, kept for compatibility; two groups in different branches can share
   a name, so don't authorize on it). Direct groups, plus groups inside groups when
   `[schema] nested_groups` is on.
 - `X-Talaan-Group-Dns` has three forms, chosen by `GatewayConfig::group_dns_header` (default: `Semicolon`, as before).
-  A DN can contain a `,` or an escaped `\;`, so the default is only safe to split on a `;` not preceded by `\`:
+  A DN can contain a `,` or an escaped `\;`, so split the default only on a `;` not preceded by an unescaped
+  backslash:
   - `Semicolon` (default): one header, the DNs joined by `;`.
   - `Json`: one header holding a JSON array of strings, e.g. `["cn=ops\\,team\\;x,ou=groups,dc=example,dc=org"]`;
     needs no splitting.
-  - `Repeated`: the header once per DN, no header at all for a user in no group.
+  - `Repeated`: the header once per DN; a user in no group gets one empty header, as `Semicolon` does.
 - **401** with `WWW-Authenticate: Basic`, **403** (not in a required group), **429** with `Retry-After`.
 - Lockout and rate limits are the same as for LDAP binds. Successful logins are cached (default 30 s) and dropped as
   soon as the user, their password or one of their groups changes. Since 0.6.1 a lockout refuses a cached login too.

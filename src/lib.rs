@@ -98,13 +98,15 @@ pub struct GatewayConfig {
 /// The form of `X-Talaan-Group-Dns`. A DN can contain an escaped `\;`, so a gateway splitting
 /// the default form must split only on a `;` not preceded by `\`; the others need no splitting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GroupDnsHeader {
     /// One header, DNs separated by `;` (the default, as before).
     #[default]
     Semicolon,
     /// One header holding a JSON array of strings: `["cn=a,dc=x","cn=b,dc=x"]`.
     Json,
-    /// The header repeated, one DN each (none when the user is in no group).
+    /// The header repeated, one DN each. A user in no group gets one empty header, as the default
+    /// does, so a copy the client sent is always replaced.
     Repeated,
 }
 
@@ -224,6 +226,7 @@ fn allowed(id: &Identity, form: GroupDnsHeader) -> Response {
                 .collect::<Vec<_>>()
                 .join(",")
         )],
+        GroupDnsHeader::Repeated if id.groups.is_empty() => vec![String::new()],
         GroupDnsHeader::Repeated => id.groups.clone(),
     };
     let mut r = StatusCode::OK.into_response();

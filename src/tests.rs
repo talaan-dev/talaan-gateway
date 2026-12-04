@@ -1,8 +1,9 @@
 use super::*;
-use crate::authorize::MAX_NAMES;
+use crate::authorize::{MAX_NAME_BYTES, MAX_NAMES, groups_named};
 use axum::body::Body;
 use axum::http::Request;
 use std::time::Duration;
+use std::time::Instant;
 use talaan_core::{DirectoryEvent, EventKind, EventSink};
 use talaan_core::{Entry, Modification, Principal};
 use tower::ServiceExt;
@@ -504,8 +505,12 @@ fn a_name_is_forgotten_on_an_event_for_its_dn() {
     let names = w.cache.names_map();
     assert!(!names.contains_key("admins"), "the event was for its DN");
     assert!(
-        names.contains_key("ops") && names.contains_key("nobody-has-this"),
-        "others kept"
+        names.contains_key("ops"),
+        "a name resolved to another DN is kept"
+    );
+    assert!(
+        !names.contains_key("nobody-has-this"),
+        "a cached None is looked up again"
     );
 }
 
@@ -536,12 +541,105 @@ fn a_renamed_group_forgets_its_name() {
 }
 
 #[test]
-fn the_name_cache_is_bounded() {
+fn the_name_cache_is_bounded_and_keeps_caching_new_names() {
     let w = world(Duration::from_secs(60));
     for i in 0..(MAX_NAMES + 10) {
         assert_eq!(w.cache.group(&w.dir, &format!("no-such-group-{i}")), None);
     }
-    assert!(w.cache.names_map().len() <= MAX_NAMES);
+    let names = w.cache.names_map();
+    assert!(names.len() <= MAX_NAMES);
+    assert!(
+        names.contains_key(&format!("no-such-group-{}", MAX_NAMES + 9)),
+        "the newest name is cached after the cap"
+    );
+    drop(names);
+    assert_eq!(w.cache.group(&w.dir, "admins").as_deref(), Some(ADMINS));
+    assert!(
+        w.cache.names_map().contains_key("admins"),
+        "a legitimate name still caches"
+    );
+}
+
+#[test]
+fn long_names_are_looked_up_but_not_remembered() {
+    let w = world(Duration::from_secs(60));
+    let long = "x".repeat(MAX_NAME_BYTES + 1);
+    assert_eq!(w.cache.group(&w.dir, &long), None);
+    assert!(w.cache.names_map().is_empty());
+    let at_limit = "y".repeat(MAX_NAME_BYTES);
+    assert_eq!(w.cache.group(&w.dir, &at_limit), None);
+    assert!(w.cache.names_map().contains_key(&at_limit));
+}
+
+/// A search that overlaps an event may have seen the old state: its answer is returned, not kept.
+#[test]
+fn a_lookup_overlapping_an_event_is_not_remembered() {
+    let w = world(Duration::from_secs(60));
+    let before = w.cache.generation();
+    let found = groups_named(&w.dir, "admins").unwrap(); // the search
+    w.cache.publish(&DirectoryEvent {
+        seq: 1,
+        at_ms: 0,
+        actor: "cn=test".into(),
+        dn: ALICE.into(),
+        kind: EventKind::Modified,
+        entry: Some(Entry::new(ALICE).with("cn", &["Alice"])),
+        from: None,
+    });
+    let dn = w
+        .cache
+        .remember("admins", "admins", &found, before, Instant::now());
+    assert_eq!(
+        dn.as_deref(),
+        Some(ADMINS),
+        "the fresh answer is still returned"
+    );
+    assert!(
+        !w.cache.names_map().contains_key("admins"),
+        "but not remembered"
+    );
+    let dn = w.cache.remember(
+        "admins",
+        "admins",
+        &found,
+        w.cache.generation(),
+        Instant::now(),
+    );
+    assert_eq!(dn.as_deref(), Some(ADMINS));
+    assert!(
+        w.cache.names_map().contains_key("admins"),
+        "with no event in between, it is"
+    );
+}
+
+/// A cached "matches nobody" is dropped by a real user change, so it is looked up again.
+#[test]
+fn an_ambiguous_name_is_looked_up_again_after_a_user_event() {
+    let w = world(Duration::from_secs(60));
+    add_group(
+        &w,
+        "cn=admins-two,ou=groups,dc=example,dc=org",
+        "admins",
+        &[ALICE],
+    );
+    assert_eq!(w.cache.group(&w.dir, "admins"), None);
+    assert!(w.cache.names_map().contains_key("admins"));
+    w.dir
+        .modify(
+            &Principal::Admin("cn=test".into()),
+            ALICE,
+            &[Modification::Replace("sn".into(), vec!["B".into()])],
+        )
+        .unwrap();
+    assert!(
+        !w.cache.names_map().contains_key("admins"),
+        "the user event dropped it"
+    );
+    assert_eq!(
+        w.cache.group(&w.dir, "admins"),
+        None,
+        "still ambiguous, now re-read"
+    );
 }
 
 /// Splits a `;`-joined header on the `;` that aren't escaped as `\;` in a DN.
@@ -637,9 +735,22 @@ async fn the_group_dns_header_forms() {
     )
     .await;
     assert_eq!(r.status(), StatusCode::OK);
-    assert!(
-        dns(&r).is_empty(),
-        "repeated: no header for a user in no group"
+    assert_eq!(
+        dns(&r),
+        vec![String::new()],
+        "repeated: one empty header for no group"
+    );
+    let r = call_with(
+        &w,
+        with(GroupDnsHeader::Json),
+        "/gateway/auth",
+        Some(&nobody),
+    )
+    .await;
+    assert_eq!(
+        dns(&r),
+        vec!["[]".to_string()],
+        "json: an empty array for no group"
     );
     let r = call(&w, "/gateway/auth", Some(&nobody)).await;
     assert_eq!(
@@ -671,4 +782,10 @@ fn json_strings_are_escaped() {
         r#""cn=a\\;b \"q\",dc=x""#
     );
     assert_eq!(json_string("a\u{1}b"), r#""a\u0001b""#);
+    assert_eq!(json_string("café"), "\"café\"", "non-ASCII is kept as is");
+    assert_eq!(
+        json_string("a\u{7f}b"),
+        "\"a\u{7f}b\"",
+        "DEL is not a control character in JSON"
+    );
 }

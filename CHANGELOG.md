@@ -7,17 +7,22 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
-- `GatewayConfig::group_dns_header` (`GroupDnsHeader`): how `X-Talaan-Group-Dns` lists the user's group DNs.
-  `Semicolon` (the default, unchanged: one header, DNs joined by `;`), `Json` (one header holding a JSON array of
-  strings, which needs no splitting even when a DN has a `;` or `,`), or `Repeated` (one header per DN, none for a
-  user in no group). The README documents the forms.
+- `GatewayConfig::group_dns_header` (`GroupDnsHeader`, `#[non_exhaustive]`): how `X-Talaan-Group-Dns` lists the
+  user's group DNs. `Semicolon` (the default, unchanged: one header, DNs joined by `;`), `Json` (one header holding a
+  JSON array of strings, `[]` for no group, which needs no splitting even when a DN has a `;` or `,`), or `Repeated`
+  (one header per DN; one empty header for a user in no group, as `Semicolon` gives). The README documents the forms.
 - A bare policy group name (`?group=admins`) is cached for the cache TTL, so a subtree search isn't repeated on every
-  cache miss. The cache is dropped whenever a group is added, changed, deleted or renamed (a look-alike can appear
-  anywhere), and a name is dropped when an event names the DN it resolved to. Bounded to 1,024 names.
+  lookup. The cache is dropped whenever a group is added, changed, deleted or renamed (a look-alike can appear
+  anywhere). A name is dropped when a user or other non-group event arrives, or when an event names the DN it
+  resolved to. Bounded to 1,024 names: when full, expired names go first, then the one expiring soonest. Names longer
+  than 255 bytes are not cached.
 
 ### Changed
 - A bare group name that matches several groups is logged as a warning (with the count, not the DNs) rather than an
-  error. Behaviour is unchanged: it still matches nobody. A name matching none is still an error.
+  error. Behaviour is unchanged: it still matches nobody. A name matching none is still an error. Both are logged on
+  each lookup that isn't cached: at most once per TTL per name, and on every lookup for a name too long to cache.
+- `GatewayConfig` gained a public field, `group_dns_header`. Build it with `..Default::default()`, as the 0.6.0
+  change already requires.
 
 ## [0.6.1] - 2026-12-04
 

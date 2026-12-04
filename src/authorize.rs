@@ -4,6 +4,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use talaan_core::application::directory::API_ACTOR;
 use talaan_core::{
@@ -42,7 +43,7 @@ impl Policy {
 pub fn resolve_group(dir: &Directory, want: &str) -> Result<String, DirError> {
     if want.contains('=') {
         return dn::normalize(want).map_err(|_| {
-            tracing::error!(group = %want, "gateway policy: not a valid group DN");
+            tracing::error!(group = ?want, "gateway policy: not a valid group DN");
             DirError::InsufficientAccess
         });
     }
@@ -61,13 +62,13 @@ pub fn resolve_group(dir: &Directory, want: &str) -> Result<String, DirError> {
 fn not_one(want: &str, matches: usize) {
     if matches == 0 {
         tracing::error!(
-            group = %want,
+            group = ?want,
             "gateway policy: a bare group name must match exactly one group; use its DN \
              (e.g. ?group=cn=admins,ou=groups,dc=example,dc=org)"
         );
     } else {
         tracing::warn!(
-            group = %want,
+                group = ?want,
             matches,
             "gateway policy: a bare group name matches several groups, so it matches nobody; \
              rename the look-alike group or use its DN (e.g. ?group=cn=admins,ou=groups,dc=example,dc=org)"
@@ -78,7 +79,7 @@ fn not_one(want: &str, matches: usize) {
 const GROUP_CLASSES: [&str; 3] = ["groupOfNames", "groupOfUniqueNames", "posixGroup"];
 
 /// The normalised DNs of every group whose `cn` is `want`.
-fn groups_named(dir: &Directory, want: &str) -> Result<Vec<String>, DirError> {
+pub(crate) fn groups_named(dir: &Directory, want: &str) -> Result<Vec<String>, DirError> {
     let reader = Principal::Admin("cn=gateway".into());
     let is_group = Filter::Or(
         GROUP_CLASSES
@@ -108,6 +109,8 @@ pub struct Identity {
 const MAX_ENTRIES: usize = 10_000;
 /// Bare group names remembered at once: they come from the request URL, so bound them.
 pub(crate) const MAX_NAMES: usize = 1_024;
+/// Longer bare names are looked up each time, not remembered.
+pub(crate) const MAX_NAME_BYTES: usize = 255;
 
 /// Recent successful decisions, so a gateway does not cost one Argon2 hash per request.
 /// Only successes are cached, so every failure still counts towards lockout. As an
@@ -119,6 +122,9 @@ pub struct Cache {
     /// Bare policy group names (lowercased): the DN each resolved to (`None`: no single group),
     /// and until when.
     names: Mutex<HashMap<String, (Option<String>, Instant)>>,
+    /// Bumped by every event, under the `names` lock: a lookup whose search overlapped an event
+    /// doesn't remember its result (the event may have changed it).
+    generation: AtomicU64,
 }
 
 /// A cached decision: who, until when, and whether a hit must pass the login guards (a user
@@ -136,13 +142,14 @@ impl Cache {
             ttl,
             entries: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
     /// A policy group as a DN, with bare names remembered for the TTL (a subtree search each
     /// otherwise) and forgotten as soon as a group changes. `None`: it matches nobody.
     pub(crate) fn group(&self, dir: &Directory, want: &str) -> Option<String> {
-        if want.contains('=') || self.ttl.is_zero() {
+        if want.contains('=') || self.ttl.is_zero() || want.len() > MAX_NAME_BYTES {
             return resolve_group(dir, want).ok();
         }
         let key = want.to_lowercase(); // cn matches case-insensitively
@@ -152,9 +159,25 @@ impl Cache {
         {
             return dn.clone();
         }
+        // Read before the search (no lock held across it): an event in between must stop the
+        // result from being remembered.
+        let before = self.generation();
         // A failed search isn't remembered.
         let found = groups_named(dir, want).ok()?;
-        let dn = match found.as_slice() {
+        self.remember(&key, want, &found, before, now)
+    }
+
+    /// The DN a lookup found, remembered unless an event was published since `before`. Logs an
+    /// ambiguous name, so this is logged once per TTL per name (every time when uncached).
+    pub(crate) fn remember(
+        &self,
+        key: &str,
+        want: &str,
+        found: &[String],
+        before: u64,
+        now: Instant,
+    ) -> Option<String> {
+        let dn = match found {
             [one] => Some(one.clone()),
             _ => {
                 not_one(want, found.len());
@@ -162,13 +185,24 @@ impl Cache {
             }
         };
         let mut names = self.names_map();
-        if names.len() >= MAX_NAMES {
-            names.retain(|_, (_, until)| now < *until);
-        }
-        if names.len() < MAX_NAMES {
-            names.insert(key, (dn.clone(), now + self.ttl));
+        if self.generation() == before {
+            if names.len() >= MAX_NAMES {
+                names.retain(|_, (_, until)| now < *until);
+            }
+            if names.len() >= MAX_NAMES {
+                // Full of live names: drop the one expiring soonest, so new names still cache.
+                let oldest = names.iter().min_by_key(|(_, (_, until))| *until);
+                if let Some(oldest) = oldest.map(|(k, _)| k.clone()) {
+                    names.remove(&oldest);
+                }
+            }
+            names.insert(key.to_string(), (dn.clone(), now + self.ttl));
         }
         dn
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     pub(crate) fn names_map(
@@ -240,10 +274,13 @@ impl EventSink for Cache {
                 .any(|c| GROUP_CLASSES.iter().any(|g| g.eq_ignore_ascii_case(c)))
         });
         let mut names = self.names_map();
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if group || ev.from.is_some() {
             names.clear();
         } else {
-            names.retain(|_, (dn, _)| dn.as_ref() != Some(&ev.dn));
+            // Also a cached None: a user's change can't make a name ambiguous, but the event
+            // can't say a None is still right either, so it's looked up again.
+            names.retain(|_, (dn, _)| dn.is_some() && dn.as_ref() != Some(&ev.dn));
         }
     }
 }
