@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- A user or DN that a header can't carry (a control character or DEL) is now refused (403) instead of being
+  answered 200 without that header. Every identity header is always sent, so a proxy replaces a copy the
+  client sent: a group name or group DN that a header can't carry is left out on its own (the default
+  semicolon form used to drop the whole `X-Talaan-Group-Dns` header), and the JSON form escapes DEL.
+
 ## [0.7.0] - 2026-12-05
 
 ### Added
