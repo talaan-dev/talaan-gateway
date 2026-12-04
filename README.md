@@ -15,13 +15,27 @@ to Talaan, and lets the request through when Talaan answers 200.
 | `/gateway/auth/<original path>` | Envoy, Emissary, Istio `ext_authz` (HTTP) | login only; check `X-Talaan-Group-Dns` in the gateway |
 
 Name groups by DN: `?group=cn=admins,ou=groups,dc=example,dc=org`. A bare name (`?group=admins`) must be the `cn` of
-exactly one group in the directory. If none or several match, it matches nobody and Talaan logs an error, so a user
-who may create groups somewhere can't pass a policy with a look-alike group of the same name.
+exactly one group in the directory. If none match, it matches nobody and Talaan logs an error; if several do, it
+matches nobody and Talaan logs a warning (with the count, not the DNs), so a user who may create groups somewhere
+can't pass a policy with a look-alike group of the same name. The warning is logged when a name is looked up rather
+than served from the cache: normally once per cache TTL per name, and also after any event that drops it from the cache (a group change
+clears them all; a user or other non-group event clears names that matched nobody), after an eviction, after an
+event that lands during a lookup, and on every lookup of a name longer than 255 bytes. A bare name's result is cached for the
+cache TTL (at most 1,024 names; the one expiring soonest is dropped when full). The cache is dropped when a group is
+added, changed, deleted or renamed; a user or other non-group event drops names that matched nobody; and a name is
+dropped when an event names the DN it resolved to.
 
-- **200** with `X-Talaan-User`, `X-Talaan-Dn`, `X-Talaan-Group-Dns` (the user's group DNs separated by `;`: authorize
-  on these) and `X-Talaan-Groups` (comma-separated group names, kept for compatibility; two groups in different
-  branches can share a name, so don't authorize on it). Direct groups, plus groups inside groups when
+- **200** with `X-Talaan-User`, `X-Talaan-Dn`, `X-Talaan-Group-Dns` (the user's group DNs: authorize on these) and
+  `X-Talaan-Groups` (comma-separated group names, kept for compatibility; two groups in different branches can share
+  a name, so don't authorize on it). Direct groups, plus groups inside groups when
   `[schema] nested_groups` is on.
+- `X-Talaan-Group-Dns` has three forms, chosen by `GatewayConfig::group_dns_header` (default: `Semicolon`, as before).
+  A DN can contain a `,` or an escaped `\;`, so split the default only on a `;` not preceded by an unescaped
+  backslash:
+  - `Semicolon` (default): one header, the DNs joined by `;`.
+  - `Json`: one header holding a JSON array of strings, e.g. `["cn=ops\\,team\\;x,ou=groups,dc=example,dc=org"]`;
+    needs no splitting.
+  - `Repeated`: the header once per DN; a user in no group gets one empty header, as `Semicolon` does.
 - **401** with `WWW-Authenticate: Basic`, **403** (not in a required group), **429** with `Retry-After`.
 - Lockout and rate limits are the same as for LDAP binds. Successful logins are cached (default 30 s) and dropped as
   soon as the user, their password or one of their groups changes. Since 0.6.1 a lockout refuses a cached login too.
@@ -81,6 +95,8 @@ let app = app.merge(talaan_gateway::router(dir, cache, GatewayConfig {
     trusted_proxies,
     // Must change at next login: send such users to the web UI's form (unset: a 403).
     change_password_url: Some("https://id.example.org/ui/change-password".into()),
+    // Optional: `Json` or `Repeated` instead of the default `;`-joined header.
+    group_dns_header: talaan_gateway::GroupDnsHeader::Json,
     ..Default::default()
 }));
 ```

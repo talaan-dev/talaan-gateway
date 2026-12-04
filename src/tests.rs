@@ -1,7 +1,10 @@
 use super::*;
+use crate::authorize::{MAX_NAME_BYTES, MAX_NAMES, groups_named};
 use axum::body::Body;
 use axum::http::Request;
 use std::time::Duration;
+use std::time::Instant;
+use talaan_core::{DirectoryEvent, EventKind, EventSink};
 use talaan_core::{Entry, Modification, Principal};
 use tower::ServiceExt;
 
@@ -417,4 +420,433 @@ fn a_lock_kept_in_memory_refuses_a_cached_decision() {
     assert!(authorize(&w.dir, &w.cache, &c, &token, &any).is_ok());
     fail_until_locked(&w, talaan_core::application::directory::API_ACTOR);
     assert!(authorize(&w.dir, &w.cache, &c, &token, &any).is_ok());
+}
+
+fn add_group(w: &World, dn: &str, cn: &str, members: &[&str]) {
+    w.dir
+        .add(
+            &Principal::Admin("cn=test".into()),
+            Entry::new(dn)
+                .with("objectClass", &["top", "groupOfNames"])
+                .with("cn", &[cn])
+                .with("member", members),
+        )
+        .unwrap();
+}
+
+/// 0.7.0: a bare policy name is looked up once per TTL, not on every cache miss, and forgotten as
+/// soon as a group changes; a name that becomes ambiguous matches nobody.
+#[test]
+fn bare_group_names_are_cached_and_forgotten_when_groups_change() {
+    let w = world(Duration::from_secs(60)); // `w.cache` is the directory's event sink
+    let unhooked = Cache::new(Duration::from_secs(60)); // hears no events: shows the caching
+    assert_eq!(w.cache.group(&w.dir, "admins").as_deref(), Some(ADMINS));
+    assert_eq!(
+        unhooked.group(&w.dir, "Admins").as_deref(),
+        Some(ADMINS),
+        "cn is case-blind"
+    );
+    assert!(w.cache.names_map().contains_key("admins"));
+
+    w.dir
+        .add(
+            &Principal::Admin("cn=test".into()),
+            Entry::new("ou=projects,dc=example,dc=org")
+                .with("objectClass", &["top", "organizationalUnit"])
+                .with("ou", &["projects"]),
+        )
+        .unwrap();
+    add_group(
+        &w,
+        "cn=admins,ou=projects,dc=example,dc=org",
+        "admins",
+        &[ALICE],
+    );
+
+    assert_eq!(
+        unhooked.group(&w.dir, "admins").as_deref(),
+        Some(ADMINS),
+        "remembered for the TTL without a lookup"
+    );
+    assert_eq!(
+        w.cache.group(&w.dir, "admins"),
+        None,
+        "the look-alike group made it ambiguous"
+    );
+    assert!(
+        resolve_group(&w.dir, "admins").is_err(),
+        "the resolver agrees"
+    );
+    // A DN never needs the name cache.
+    assert_eq!(w.cache.group(&w.dir, ADMINS).as_deref(), Some(ADMINS));
+}
+
+/// An event for a cached name's DN drops that name, and only that one (here the group no longer
+/// has a group objectClass in the event's state, so the rest of the cache is kept).
+#[test]
+fn a_name_is_forgotten_on_an_event_for_its_dn() {
+    let w = world(Duration::from_secs(60));
+    add_group(&w, "cn=ops,ou=groups,dc=example,dc=org", "ops", &[ALICE]);
+    assert_eq!(w.cache.group(&w.dir, "admins").as_deref(), Some(ADMINS));
+    assert_eq!(
+        w.cache.group(&w.dir, "ops").as_deref(),
+        Some("cn=ops,ou=groups,dc=example,dc=org")
+    );
+    assert_eq!(w.cache.group(&w.dir, "nobody-has-this"), None);
+    w.cache.publish(&DirectoryEvent {
+        seq: 1,
+        at_ms: 0,
+        actor: "cn=test".into(),
+        dn: ADMINS.into(),
+        kind: EventKind::Modified,
+        entry: Some(Entry::new(ADMINS).with("cn", &["admins"])),
+        from: None,
+    });
+    let names = w.cache.names_map();
+    assert!(!names.contains_key("admins"), "the event was for its DN");
+    assert!(
+        names.contains_key("ops"),
+        "a name resolved to another DN is kept"
+    );
+    assert!(
+        !names.contains_key("nobody-has-this"),
+        "a cached None is looked up again"
+    );
+}
+
+/// A rename, which the event can't describe, forgets every name: the old name is gone and the
+/// new cn resolves.
+#[test]
+fn a_renamed_group_forgets_its_name() {
+    let w = world(Duration::from_secs(60));
+    assert_eq!(w.cache.group(&w.dir, "admins").as_deref(), Some(ADMINS));
+    w.dir
+        .rename(
+            &Principal::Admin("cn=test".into()),
+            ADMINS,
+            "cn=staff",
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        w.cache.group(&w.dir, "admins"),
+        None,
+        "no longer named admins"
+    );
+    assert_eq!(
+        w.cache.group(&w.dir, "staff").as_deref(),
+        Some("cn=staff,ou=groups,dc=example,dc=org")
+    );
+}
+
+#[test]
+fn the_name_cache_is_bounded_and_keeps_caching_new_names() {
+    let w = world(Duration::from_secs(60));
+    for i in 0..(MAX_NAMES + 10) {
+        assert_eq!(w.cache.group(&w.dir, &format!("no-such-group-{i}")), None);
+    }
+    let names = w.cache.names_map();
+    assert!(names.len() <= MAX_NAMES);
+    assert!(
+        names.contains_key(&format!("no-such-group-{}", MAX_NAMES + 9)),
+        "the newest name is cached after the cap"
+    );
+    drop(names);
+    assert_eq!(w.cache.group(&w.dir, "admins").as_deref(), Some(ADMINS));
+    assert!(
+        w.cache.names_map().contains_key("admins"),
+        "a legitimate name still caches"
+    );
+}
+
+#[test]
+fn long_names_are_looked_up_but_not_remembered() {
+    let w = world(Duration::from_secs(60));
+    let long = "x".repeat(MAX_NAME_BYTES + 1);
+    assert_eq!(w.cache.group(&w.dir, &long), None);
+    assert!(w.cache.names_map().is_empty());
+    let at_limit = "y".repeat(MAX_NAME_BYTES);
+    assert_eq!(w.cache.group(&w.dir, &at_limit), None);
+    assert!(w.cache.names_map().contains_key(&at_limit));
+}
+
+/// A search that overlaps an event may have seen the old state: its answer is returned, not kept.
+#[test]
+fn a_lookup_overlapping_an_event_is_not_remembered() {
+    let w = world(Duration::from_secs(60));
+    let before = w.cache.generation();
+    let found = groups_named(&w.dir, "admins").unwrap(); // the search
+    w.cache.publish(&DirectoryEvent {
+        seq: 1,
+        at_ms: 0,
+        actor: "cn=test".into(),
+        dn: ALICE.into(),
+        kind: EventKind::Modified,
+        entry: Some(Entry::new(ALICE).with("cn", &["Alice"])),
+        from: None,
+    });
+    let dn = w
+        .cache
+        .remember("admins", "admins", &found, before, Instant::now());
+    assert_eq!(
+        dn.as_deref(),
+        Some(ADMINS),
+        "the fresh answer is still returned"
+    );
+    assert!(
+        !w.cache.names_map().contains_key("admins"),
+        "but not remembered"
+    );
+    let dn = w.cache.remember(
+        "admins",
+        "admins",
+        &found,
+        w.cache.generation(),
+        Instant::now(),
+    );
+    assert_eq!(dn.as_deref(), Some(ADMINS));
+    assert!(
+        w.cache.names_map().contains_key("admins"),
+        "with no event in between, it is"
+    );
+}
+
+/// A cached "matches nobody" is dropped by a real user change, so it is looked up again.
+#[test]
+fn an_ambiguous_name_is_looked_up_again_after_a_user_event() {
+    let w = world(Duration::from_secs(60));
+    add_group(
+        &w,
+        "cn=admins-two,ou=groups,dc=example,dc=org",
+        "admins",
+        &[ALICE],
+    );
+    assert_eq!(w.cache.group(&w.dir, "admins"), None);
+    assert!(w.cache.names_map().contains_key("admins"));
+    w.dir
+        .modify(
+            &Principal::Admin("cn=test".into()),
+            ALICE,
+            &[Modification::Replace("sn".into(), vec!["B".into()])],
+        )
+        .unwrap();
+    assert!(
+        !w.cache.names_map().contains_key("admins"),
+        "the user event dropped it"
+    );
+    assert_eq!(
+        w.cache.group(&w.dir, "admins"),
+        None,
+        "still ambiguous, now re-read"
+    );
+}
+
+/// Splits a `;`-joined header on the `;` that aren't escaped as `\;` in a DN.
+fn split_unescaped(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut esc) = (vec![], String::new(), false);
+    for c in s.chars() {
+        match c {
+            '\\' if !esc => {
+                esc = true;
+                cur.push(c);
+                continue;
+            }
+            ';' if !esc => out.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+        esc = false;
+    }
+    out.push(cur);
+    out
+}
+
+/// 0.7.0: `X-Talaan-Group-Dns` as one `;`-separated header (default), a JSON array, or repeated.
+/// A group DN with a comma and an escaped `\;` must come through every form intact.
+#[tokio::test]
+async fn the_group_dns_header_forms() {
+    let w = world(Duration::ZERO);
+    let ops = dn::normalize(r"cn=ops\,team\;x,ou=groups,dc=example,dc=org").unwrap();
+    add_group(&w, &ops, "ops,team;x", &[ALICE]);
+    dir_add_user(&w, "bob", "pw");
+    let ok = basic("alice", "secret");
+    let with = |f| GatewayConfig {
+        group_dns_header: f,
+        ..Default::default()
+    };
+    let dns = |r: &Response| -> Vec<String> {
+        r.headers()
+            .get_all("x-talaan-group-dns")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    };
+    let mut both = [ADMINS.to_string(), ops.clone()];
+    both.sort();
+
+    let r = call(&w, "/gateway/auth", Some(&ok)).await;
+    let mut got = split_unescaped(&dns(&r)[0]);
+    got.sort();
+    assert_eq!(dns(&r).len(), 1, "default: one header");
+    assert_eq!(
+        got, both,
+        r"default: `;`-separated, the escaped `\;` kept inside the DN"
+    );
+    assert_eq!(split_unescaped(&format!("{ops};{ADMINS}")).len(), 2);
+    assert_eq!(
+        dns(&r)[0].split(';').count(),
+        3,
+        "a plain split of the default is wrong: a DN has a `;`"
+    );
+
+    let r = call_with(&w, with(GroupDnsHeader::Json), "/gateway/auth", Some(&ok)).await;
+    let json = &dns(&r)[0];
+    assert!(json.starts_with("[\"") && json.ends_with("\"]"), "{json}");
+    for d in &both {
+        assert!(json.contains(&json_string(d)), "{json}");
+    }
+    assert_eq!(dns(&r).len(), 1);
+
+    let r = call_with(
+        &w,
+        with(GroupDnsHeader::Repeated),
+        "/gateway/auth",
+        Some(&ok),
+    )
+    .await;
+    let mut got = dns(&r);
+    got.sort();
+    assert_eq!(
+        got, both,
+        "repeated: one header per DN, the `;` in a DN untouched"
+    );
+    assert_eq!(
+        r.headers()["x-talaan-user"],
+        "alice",
+        "the other headers once each"
+    );
+
+    let nobody = basic("bob", "pw");
+    let r = call_with(
+        &w,
+        with(GroupDnsHeader::Repeated),
+        "/gateway/auth",
+        Some(&nobody),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        dns(&r),
+        vec![String::new()],
+        "repeated: one empty header for no group"
+    );
+    let r = call_with(
+        &w,
+        with(GroupDnsHeader::Json),
+        "/gateway/auth",
+        Some(&nobody),
+    )
+    .await;
+    assert_eq!(
+        dns(&r),
+        vec!["[]".to_string()],
+        "json: an empty array for no group"
+    );
+    let r = call(&w, "/gateway/auth", Some(&nobody)).await;
+    assert_eq!(
+        dns(&r),
+        vec![String::new()],
+        "default: an empty header, as before"
+    );
+}
+
+fn dir_add_user(w: &World, uid: &str, pw: &str) {
+    w.dir
+        .add(
+            &Principal::Admin("cn=test".into()),
+            Entry::new(format!("uid={uid},ou=people,dc=example,dc=org"))
+                .with("objectClass", &["top", "inetOrgPerson"])
+                .with("uid", &[uid])
+                .with("cn", &[uid])
+                .with("sn", &["X"])
+                .with("userPassword", &[pw]),
+        )
+        .unwrap();
+}
+
+#[test]
+fn json_strings_are_escaped() {
+    assert_eq!(json_string("cn=a,dc=x"), r#""cn=a,dc=x""#);
+    assert_eq!(
+        json_string(r#"cn=a\;b "q",dc=x"#),
+        r#""cn=a\\;b \"q\",dc=x""#
+    );
+    assert_eq!(json_string("a\u{1}b"), r#""a\u0001b""#);
+    assert_eq!(json_string("café"), "\"café\"", "non-ASCII is kept as is");
+    assert_eq!(
+        json_string("a\u{7f}b"),
+        "\"a\u{7f}b\"",
+        "DEL is not a control character in JSON"
+    );
+}
+
+/// A value HeaderValue refuses (a control character) is left out of each form. Repeated still
+/// emits one empty header, so a client's copy is replaced; Semicolon keeps its old behaviour.
+#[test]
+fn group_dns_values_leave_out_what_a_header_cannot_carry() {
+    let bad = "cn=a\u{1}b,dc=x".to_string();
+    let good = "cn=ops,dc=x".to_string();
+    let text = |v: Vec<HeaderValue>| -> Vec<String> {
+        v.iter().map(|v| v.to_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(
+        text(group_dns_values(
+            std::slice::from_ref(&bad),
+            GroupDnsHeader::Repeated
+        )),
+        vec![""]
+    );
+    assert_eq!(
+        text(group_dns_values(
+            &[bad.clone(), good.clone()],
+            GroupDnsHeader::Repeated
+        )),
+        vec![good.clone()],
+        "a bad DN is dropped, the good one kept"
+    );
+    assert!(group_dns_values(std::slice::from_ref(&bad), GroupDnsHeader::Semicolon).is_empty());
+    assert_eq!(
+        text(group_dns_values(&[bad], GroupDnsHeader::Json)),
+        vec![r#"["cn=a\u0001b,dc=x"]"#],
+        "json escapes the control character, so nothing is lost"
+    );
+    assert_eq!(
+        text(group_dns_values(&[], GroupDnsHeader::Repeated)),
+        vec![""]
+    );
+    assert_eq!(
+        text(group_dns_values(&[], GroupDnsHeader::Json)),
+        vec!["[]"]
+    );
+}
+
+/// `json_string` output parses back to the input, for the characters that need care.
+#[test]
+fn json_strings_round_trip_through_a_json_parser() {
+    let tricky = [
+        "cn=a,dc=x",
+        r"cn=a\;b",
+        r"cn=ops\,team\;x",
+        "say \"hi\"",
+        "back\\slash",
+        "tab\there\nnewline",
+        "nul\u{0}and\u{1f}",
+        "del\u{7f}and\u{2028}",
+        "café — 名前 🦀",
+        "",
+    ];
+    for s in tricky {
+        let parsed: String = serde_json::from_str(&json_string(s)).unwrap();
+        assert_eq!(parsed, s, "round trip of {s:?}");
+    }
 }

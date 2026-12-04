@@ -4,6 +4,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use talaan_core::application::directory::API_ACTOR;
 use talaan_core::{
@@ -42,13 +43,46 @@ impl Policy {
 pub fn resolve_group(dir: &Directory, want: &str) -> Result<String, DirError> {
     if want.contains('=') {
         return dn::normalize(want).map_err(|_| {
-            tracing::error!(group = %want, "gateway policy: not a valid group DN");
+            tracing::error!(group = ?want, "gateway policy: not a valid group DN");
             DirError::InsufficientAccess
         });
     }
+    let found = groups_named(dir, want)?;
+    match found.as_slice() {
+        [one] => Ok(one.clone()),
+        _ => {
+            not_one(want, found.len());
+            Err(DirError::InsufficientAccess)
+        }
+    }
+}
+
+/// Logs why a bare name matched nobody: an error when none matched, a warning when several did
+/// (a look-alike group; the names logged are the count, not the DNs).
+fn not_one(want: &str, matches: usize) {
+    if matches == 0 {
+        tracing::error!(
+            group = ?want,
+            "gateway policy: a bare group name must match exactly one group; use its DN \
+             (e.g. ?group=cn=admins,ou=groups,dc=example,dc=org)"
+        );
+    } else {
+        tracing::warn!(
+                group = ?want,
+            matches,
+            "gateway policy: a bare group name matches several groups, so it matches nobody; \
+             rename the look-alike group or use its DN (e.g. ?group=cn=admins,ou=groups,dc=example,dc=org)"
+        );
+    }
+}
+
+const GROUP_CLASSES: [&str; 3] = ["groupOfNames", "groupOfUniqueNames", "posixGroup"];
+
+/// The normalised DNs of every group whose `cn` is `want`.
+pub(crate) fn groups_named(dir: &Directory, want: &str) -> Result<Vec<String>, DirError> {
     let reader = Principal::Admin("cn=gateway".into());
     let is_group = Filter::Or(
-        ["groupOfNames", "groupOfUniqueNames", "posixGroup"]
+        GROUP_CLASSES
             .iter()
             .map(|c| Filter::Equal("objectClass".into(), (*c).into()))
             .collect(),
@@ -60,18 +94,7 @@ pub fn resolve_group(dir: &Directory, want: &str) -> Result<String, DirError> {
             found.push(dn::normalize(&e.dn)?);
         }
     }
-    match found.as_slice() {
-        [one] => Ok(one.clone()),
-        _ => {
-            tracing::error!(
-                group = %want,
-                matches = found.len(),
-                "gateway policy: a bare group name must match exactly one group; use its DN \
-                 (e.g. ?group=cn=admins,ou=groups,dc=example,dc=org)"
-            );
-            Err(DirError::InsufficientAccess)
-        }
-    }
+    Ok(found)
 }
 
 /// Who passed. `groups` are normalised DNs of the direct groups (no nesting).
@@ -84,6 +107,10 @@ pub struct Identity {
 }
 
 const MAX_ENTRIES: usize = 10_000;
+/// Bare group names remembered at once: they come from the request URL, so bound them.
+pub(crate) const MAX_NAMES: usize = 1_024;
+/// Longer bare names are looked up each time, not remembered.
+pub(crate) const MAX_NAME_BYTES: usize = 255;
 
 /// Recent successful decisions, so a gateway does not cost one Argon2 hash per request.
 /// Only successes are cached, so every failure still counts towards lockout. As an
@@ -92,6 +119,12 @@ const MAX_ENTRIES: usize = 10_000;
 pub struct Cache {
     ttl: Duration,
     entries: Mutex<HashMap<[u8; 32], Cached>>,
+    /// Bare policy group names (lowercased): the DN each resolved to (`None`: no single group),
+    /// and until when.
+    names: Mutex<HashMap<String, (Option<String>, Instant)>>,
+    /// Bumped by every event, under the `names` lock: a lookup whose search overlapped an event
+    /// doesn't remember its result (the event may have changed it).
+    generation: AtomicU64,
 }
 
 /// A cached decision: who, until when, and whether a hit must pass the login guards (a user
@@ -108,7 +141,74 @@ impl Cache {
         Self {
             ttl,
             entries: Mutex::new(HashMap::new()),
+            names: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// A policy group as a DN, with bare names remembered for the TTL (a subtree search each
+    /// otherwise) and forgotten as soon as a group changes. `None`: it matches nobody.
+    pub(crate) fn group(&self, dir: &Directory, want: &str) -> Option<String> {
+        if want.contains('=') || self.ttl.is_zero() || want.len() > MAX_NAME_BYTES {
+            return resolve_group(dir, want).ok();
+        }
+        let key = want.to_lowercase(); // cn matches case-insensitively
+        let now = Instant::now();
+        if let Some((dn, until)) = self.names_map().get(&key)
+            && now < *until
+        {
+            return dn.clone();
+        }
+        // Read before the search (no lock held across it): an event in between must stop the
+        // result from being remembered.
+        let before = self.generation();
+        // A failed search isn't remembered.
+        let found = groups_named(dir, want).ok()?;
+        self.remember(&key, want, &found, before, now)
+    }
+
+    /// The DN a lookup found, remembered unless an event was published since `before`. Logs an
+    /// ambiguous name, so this is logged once per TTL per name (every time when uncached).
+    pub(crate) fn remember(
+        &self,
+        key: &str,
+        want: &str,
+        found: &[String],
+        before: u64,
+        now: Instant,
+    ) -> Option<String> {
+        let dn = match found {
+            [one] => Some(one.clone()),
+            _ => {
+                not_one(want, found.len());
+                None
+            }
+        };
+        let mut names = self.names_map();
+        if self.generation() == before {
+            if names.len() >= MAX_NAMES {
+                names.retain(|_, (_, until)| now < *until);
+            }
+            if names.len() >= MAX_NAMES {
+                // Full of live names: drop the one expiring soonest, so new names still cache.
+                let oldest = names.iter().min_by_key(|(_, (_, until))| *until);
+                if let Some(oldest) = oldest.map(|(k, _)| k.clone()) {
+                    names.remove(&oldest);
+                }
+            }
+            names.insert(key.to_string(), (dn.clone(), now + self.ttl));
+        }
+        dn
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn names_map(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (Option<String>, Instant)>> {
+        self.names.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn key(header: &str, p: &Policy) -> [u8; 32] {
@@ -164,6 +264,24 @@ impl EventSink for Cache {
         let hit = |d: &String| *d == ev.dn || ev.from.as_ref() == Some(d);
         self.map()
             .retain(|_, c| !hit(&c.id.dn) && !c.id.groups.iter().any(hit));
+        // A bare name can resolve differently after a change to any group (a new look-alike
+        // included), a delete, or a rename. Otherwise only a name resolved to this DN is stale.
+        // `entry` is the full state after the change, so its objectClass says whether it's a group.
+        let group = ev.entry.as_ref().is_none_or(|e| {
+            e.get("objectClass")
+                .unwrap_or(&[])
+                .iter()
+                .any(|c| GROUP_CLASSES.iter().any(|g| g.eq_ignore_ascii_case(c)))
+        });
+        let mut names = self.names_map();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if group || ev.from.is_some() {
+            names.clear();
+        } else {
+            // Also a cached None: a user's change can't make a name ambiguous, but the event
+            // can't say a None is still right either, so it's looked up again.
+            names.retain(|_, (dn, _)| dn.is_some() && dn.as_ref() != Some(&ev.dn));
+        }
     }
 }
 
@@ -202,11 +320,7 @@ pub fn authorize(
         },
     };
     // A name that resolves to no single group matches nobody (resolve_group logs why).
-    let wanted: Vec<Option<String>> = policy
-        .groups
-        .iter()
-        .map(|g| resolve_group(dir, g).ok())
-        .collect();
+    let wanted: Vec<Option<String>> = policy.groups.iter().map(|g| cache.group(dir, g)).collect();
     if !policy.admits(&wanted, &id.groups) {
         return Err(DirError::InsufficientAccess);
     }
