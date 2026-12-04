@@ -90,6 +90,21 @@ pub struct GatewayConfig {
     /// Let users with a pending password change through anyway (for apps that can't send them
     /// anywhere to change it). Default: refused, whenever the server enforces must-change.
     pub allow_pending_password_change: bool,
+    /// How `X-Talaan-Group-Dns` lists the user's group DNs.
+    pub group_dns_header: GroupDnsHeader,
+}
+
+/// The form of `X-Talaan-Group-Dns`. A DN can contain an escaped `\;`, so a gateway splitting
+/// the default form must split only on a `;` not preceded by `\`; the others need no splitting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupDnsHeader {
+    /// One header, DNs separated by `;` (the default, as before).
+    #[default]
+    Semicolon,
+    /// One header holding a JSON array of strings: `["cn=a,dc=x","cn=b,dc=x"]`.
+    Json,
+    /// The header repeated, one DN each (none when the user is in no group).
+    Repeated,
 }
 
 struct Gw {
@@ -160,7 +175,7 @@ async fn decide(
     .unwrap_or_else(|e| Err(DirError::Internal(e.to_string())));
     match r {
         Ok((_, true)) => must_change_first(gw.cfg.change_password_url.as_deref()),
-        Ok((id, false)) => allowed(&id),
+        Ok((id, false)) => allowed(&id, gw.cfg.group_dns_header),
         Err(e) => denied(e),
     }
 }
@@ -192,25 +207,50 @@ fn client_ip(peer: Option<IpAddr>, h: &HeaderMap, trusted: &[Cidr]) -> Option<Ip
     Some(ip)
 }
 
-fn allowed(id: &Identity) -> Response {
+fn allowed(id: &Identity, form: GroupDnsHeader) -> Response {
     let names: Vec<String> = id
         .groups
         .iter()
         .filter_map(|g| dn::rdn(g).map(|(_, v)| v))
         .collect();
+    let group_dns: Vec<String> = match form {
+        GroupDnsHeader::Semicolon => vec![id.groups.join(";")],
+        GroupDnsHeader::Json => vec![format!(
+            "[{}]",
+            id.groups.iter().map(|g| json_string(g)).collect::<Vec<_>>().join(",")
+        )],
+        GroupDnsHeader::Repeated => id.groups.clone(),
+    };
     let mut r = StatusCode::OK.into_response();
-    for (k, v) in [
+    let fixed = [
         ("x-talaan-user", id.user.clone()),
         ("x-talaan-dn", id.dn.clone()),
         ("x-talaan-groups", names.join(",")),
-        ("x-talaan-group-dns", id.groups.join(";")),
-    ] {
+    ];
+    let dns = group_dns.into_iter().map(|v| ("x-talaan-group-dns", v));
+    for (k, v) in fixed.into_iter().chain(dns) {
         // Values with control characters are left out rather than failing the login.
         if let Ok(v) = HeaderValue::from_bytes(v.as_bytes()) {
-            r.headers_mut().insert(HeaderName::from_static(k), v);
+            r.headers_mut().append(HeaderName::from_static(k), v);
         }
     }
     r
+}
+
+/// A JSON string literal (RFC 8259): quotes, backslashes and control characters escaped.
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// A must-change user: to the change form when one is configured, else refused.

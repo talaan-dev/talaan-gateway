@@ -1,4 +1,5 @@
 use super::*;
+use crate::authorize::MAX_NAMES;
 use axum::body::Body;
 use axum::http::Request;
 use std::time::Duration;
@@ -417,4 +418,111 @@ fn a_lock_kept_in_memory_refuses_a_cached_decision() {
     assert!(authorize(&w.dir, &w.cache, &c, &token, &any).is_ok());
     fail_until_locked(&w, talaan_core::application::directory::API_ACTOR);
     assert!(authorize(&w.dir, &w.cache, &c, &token, &any).is_ok());
+}
+
+fn add_group(w: &World, dn: &str, cn: &str, members: &[&str]) {
+    w.dir
+        .add(
+            &Principal::Admin("cn=test".into()),
+            Entry::new(dn)
+                .with("objectClass", &["top", "groupOfNames"])
+                .with("cn", &[cn])
+                .with("member", members),
+        )
+        .unwrap();
+}
+
+/// 0.7.0: a bare policy name is looked up once per TTL, not on every cache miss, and forgotten as
+/// soon as a group changes; a name that becomes ambiguous is warned about and matches nobody.
+#[test]
+fn bare_group_names_are_cached_and_forgotten_when_groups_change() {
+    let w = world(Duration::from_secs(60)); // `w.cache` is the directory's event sink
+    let unhooked = Cache::new(Duration::from_secs(60)); // hears no events: shows the caching
+    assert_eq!(w.cache.group(&w.dir, "admins").as_deref(), Some(ADMINS));
+    assert_eq!(unhooked.group(&w.dir, "Admins").as_deref(), Some(ADMINS), "cn is case-blind");
+    assert!(w.cache.names_map().last_one.contains_key("admins"));
+
+    w.dir
+        .add(
+            &Principal::Admin("cn=test".into()),
+            Entry::new("ou=projects,dc=example,dc=org")
+                .with("objectClass", &["top", "organizationalUnit"])
+                .with("ou", &["projects"]),
+        )
+        .unwrap();
+    add_group(&w, "cn=admins,ou=projects,dc=example,dc=org", "admins", &[ALICE]);
+
+    assert_eq!(
+        unhooked.group(&w.dir, "admins").as_deref(),
+        Some(ADMINS),
+        "remembered for the TTL without a lookup"
+    );
+    assert_eq!(
+        w.cache.group(&w.dir, "admins"),
+        None,
+        "the new group cleared the name: it is ambiguous now"
+    );
+    assert!(
+        !w.cache.names_map().last_one.contains_key("admins"),
+        "the became-ambiguous warning was given (once)"
+    );
+    // A DN never needs the name cache.
+    assert_eq!(w.cache.group(&w.dir, ADMINS).as_deref(), Some(ADMINS));
+}
+
+#[test]
+fn the_name_cache_is_bounded() {
+    let w = world(Duration::from_secs(60));
+    for i in 0..(MAX_NAMES + 10) {
+        assert_eq!(w.cache.group(&w.dir, &format!("no-such-group-{i}")), None);
+    }
+    assert!(w.cache.names_map().now.len() <= MAX_NAMES);
+}
+
+/// 0.7.0: `X-Talaan-Group-Dns` as one `;`-separated header (default), a JSON array, or repeated.
+#[tokio::test]
+async fn the_group_dns_header_forms() {
+    let w = world(Duration::ZERO);
+    const OPS: &str = "cn=ops,ou=groups,dc=example,dc=org";
+    add_group(&w, OPS, "ops", &[ALICE]);
+    let ok = basic("alice", "secret");
+    let with = |f| GatewayConfig {
+        group_dns_header: f,
+        ..Default::default()
+    };
+    let dns = |r: &Response| -> Vec<String> {
+        r.headers()
+            .get_all("x-talaan-group-dns")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    };
+    let mut both = [ADMINS.to_string(), OPS.to_string()];
+    both.sort();
+
+    let r = call(&w, "/gateway/auth", Some(&ok)).await;
+    let mut got: Vec<String> = dns(&r)[0].split(';').map(str::to_string).collect();
+    got.sort();
+    assert_eq!(dns(&r).len(), 1);
+    assert_eq!(got, both, "default: one header, `;`-separated");
+
+    let r = call_with(&w, with(GroupDnsHeader::Json), "/gateway/auth", Some(&ok)).await;
+    let json = &dns(&r)[0];
+    assert!(json.starts_with("[\"") && json.ends_with("\"]"), "{json}");
+    for d in &both {
+        assert!(json.contains(&format!("\"{d}\"")), "{json}");
+    }
+
+    let r = call_with(&w, with(GroupDnsHeader::Repeated), "/gateway/auth", Some(&ok)).await;
+    let mut got = dns(&r);
+    got.sort();
+    assert_eq!(got, both, "repeated: one header per DN");
+    assert_eq!(r.headers()["x-talaan-user"], "alice", "the other headers once each");
+}
+
+#[test]
+fn json_strings_are_escaped() {
+    assert_eq!(json_string("cn=a,dc=x"), r#""cn=a,dc=x""#);
+    assert_eq!(json_string(r#"cn=a\;b "q",dc=x"#), r#""cn=a\;b \"q\",dc=x""#);
+    assert_eq!(json_string("a\u{1}b"), r#""a\u0001b""#);
 }
