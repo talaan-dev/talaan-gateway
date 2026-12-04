@@ -8,8 +8,9 @@
 //!   the original path and query. Authentication only: the query is ignored, so a client can't
 //!   pick its own policy. Check groups in the gateway with `X-Talaan-Groups`.
 //!
-//! 200 carries `X-Talaan-User`, `X-Talaan-Dn`, `X-Talaan-Group-Dns` (the user's group DNs,
-//! separated by `;`: the authority) and `X-Talaan-Groups` (comma-separated group names, kept for
+//! 200 carries `X-Talaan-User`, `X-Talaan-Dn`, `X-Talaan-Group-Dns` (the user's group DNs: the
+//! authority; by default one `;`-separated header, see `GatewayConfig::group_dns_header`) and
+//! `X-Talaan-Groups` (comma-separated group names, kept for
 //! compatibility: two groups in different branches can share a name, so don't authorize on it).
 //! Otherwise 401 (with `WWW-Authenticate`), 403, or 429 (with `Retry-After`). A user whose
 //! password must change at the next login (talaan-core 0.4.11, when the server enforces it) gets
@@ -217,7 +218,11 @@ fn allowed(id: &Identity, form: GroupDnsHeader) -> Response {
         GroupDnsHeader::Semicolon => vec![id.groups.join(";")],
         GroupDnsHeader::Json => vec![format!(
             "[{}]",
-            id.groups.iter().map(|g| json_string(g)).collect::<Vec<_>>().join(",")
+            id.groups
+                .iter()
+                .map(|g| json_string(g))
+                .collect::<Vec<_>>()
+                .join(",")
         )],
         GroupDnsHeader::Repeated => id.groups.clone(),
     };

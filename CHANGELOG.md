@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `GatewayConfig::group_dns_header` (`GroupDnsHeader`): how `X-Talaan-Group-Dns` lists the user's group DNs.
+  `Semicolon` (the default, unchanged: one header, DNs joined by `;`), `Json` (one header holding a JSON array of
+  strings, which needs no splitting even when a DN has a `;` or `,`), or `Repeated` (one header per DN, none for a
+  user in no group). The README documents the forms.
+- A bare policy group name (`?group=admins`) is cached for the cache TTL, so a subtree search isn't repeated on every
+  cache miss. The cache is dropped whenever a group is added, changed, deleted or renamed (a look-alike can appear
+  anywhere), and a name is dropped when an event names the DN it resolved to. Bounded to 1,024 names.
+
+### Changed
+- A bare group name that matches several groups is logged as a warning (with the count, not the DNs) rather than an
+  error. Behaviour is unchanged: it still matches nobody. A name matching none is still an error.
+
 ## [0.6.1] - 2026-12-04
 
 ### Changed

@@ -56,13 +56,23 @@ pub fn resolve_group(dir: &Directory, want: &str) -> Result<String, DirError> {
     }
 }
 
+/// Logs why a bare name matched nobody: an error when none matched, a warning when several did
+/// (a look-alike group; the names logged are the count, not the DNs).
 fn not_one(want: &str, matches: usize) {
-    tracing::error!(
-        group = %want,
-        matches,
-        "gateway policy: a bare group name must match exactly one group; use its DN \
-         (e.g. ?group=cn=admins,ou=groups,dc=example,dc=org)"
-    );
+    if matches == 0 {
+        tracing::error!(
+            group = %want,
+            "gateway policy: a bare group name must match exactly one group; use its DN \
+             (e.g. ?group=cn=admins,ou=groups,dc=example,dc=org)"
+        );
+    } else {
+        tracing::warn!(
+            group = %want,
+            matches,
+            "gateway policy: a bare group name matches several groups, so it matches nobody; \
+             rename the look-alike group or use its DN (e.g. ?group=cn=admins,ou=groups,dc=example,dc=org)"
+        );
+    }
 }
 
 const GROUP_CLASSES: [&str; 3] = ["groupOfNames", "groupOfUniqueNames", "posixGroup"];
@@ -106,15 +116,9 @@ pub(crate) const MAX_NAMES: usize = 1_024;
 pub struct Cache {
     ttl: Duration,
     entries: Mutex<HashMap<[u8; 32], Cached>>,
-    names: Mutex<Names>,
-}
-
-/// Bare policy group names: what each resolved to (`None`: no single group), until when, and
-/// the DN each last resolved to alone, to notice a name that becomes ambiguous.
-#[derive(Default)]
-pub(crate) struct Names {
-    pub(crate) now: HashMap<String, (Option<String>, Instant)>,
-    pub(crate) last_one: HashMap<String, String>,
+    /// Bare policy group names (lowercased): the DN each resolved to (`None`: no single group),
+    /// and until when.
+    names: Mutex<HashMap<String, (Option<String>, Instant)>>,
 }
 
 /// A cached decision: who, until when, and whether a hit must pass the login guards (a user
@@ -131,7 +135,7 @@ impl Cache {
         Self {
             ttl,
             entries: Mutex::new(HashMap::new()),
-            names: Mutex::new(Names::default()),
+            names: Mutex::new(HashMap::new()),
         }
     }
 
@@ -143,53 +147,33 @@ impl Cache {
         }
         let key = want.to_lowercase(); // cn matches case-insensitively
         let now = Instant::now();
-        if let Some((dn, until)) = self.names_map().now.get(&key)
+        if let Some((dn, until)) = self.names_map().get(&key)
             && now < *until
         {
             return dn.clone();
         }
-        let found = match groups_named(dir, want) {
-            Ok(f) => f,
-            Err(_) => return None, // a failed search isn't remembered
-        };
-        self.remember(&key, want, &found, now)
-    }
-
-    /// Record a lookup; warn when a name that named one group now names several (someone made
-    /// a look-alike group: policies naming it now match nobody until it's fixed).
-    fn remember(&self, key: &str, want: &str, found: &[String], now: Instant) -> Option<String> {
-        let mut n = self.names_map();
-        let dn = match found {
-            [one] => {
-                n.last_one.insert(key.to_string(), one.clone());
-                Some(one.clone())
-            }
+        // A failed search isn't remembered.
+        let found = groups_named(dir, want).ok()?;
+        let dn = match found.as_slice() {
+            [one] => Some(one.clone()),
             _ => {
-                if found.len() > 1
-                    && let Some(was) = n.last_one.remove(key)
-                {
-                    tracing::warn!(
-                        group = %want,
-                        was = %was,
-                        matches = found.len(),
-                        "gateway policy: this group name became ambiguous; policies naming it now \
-                         match nobody. Rename the look-alike group or name the group by DN"
-                    );
-                }
                 not_one(want, found.len());
                 None
             }
         };
-        if n.now.len() >= MAX_NAMES {
-            n.now.retain(|_, (_, until)| now < *until);
+        let mut names = self.names_map();
+        if names.len() >= MAX_NAMES {
+            names.retain(|_, (_, until)| now < *until);
         }
-        if n.now.len() < MAX_NAMES {
-            n.now.insert(key.to_string(), (dn.clone(), now + self.ttl));
+        if names.len() < MAX_NAMES {
+            names.insert(key, (dn.clone(), now + self.ttl));
         }
         dn
     }
 
-    pub(crate) fn names_map(&self) -> std::sync::MutexGuard<'_, Names> {
+    pub(crate) fn names_map(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (Option<String>, Instant)>> {
         self.names.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -246,16 +230,20 @@ impl EventSink for Cache {
         let hit = |d: &String| *d == ev.dn || ev.from.as_ref() == Some(d);
         self.map()
             .retain(|_, c| !hit(&c.id.dn) && !c.id.groups.iter().any(hit));
-        // Any change to a group, and any delete or move (the event no longer says what it was),
-        // may change what a bare name resolves to.
+        // A bare name can resolve differently after a change to any group (a new look-alike
+        // included), a delete, or a rename. Otherwise only a name resolved to this DN is stale.
+        // `entry` is the full state after the change, so its objectClass says whether it's a group.
         let group = ev.entry.as_ref().is_none_or(|e| {
             e.get("objectClass")
                 .unwrap_or(&[])
                 .iter()
                 .any(|c| GROUP_CLASSES.iter().any(|g| g.eq_ignore_ascii_case(c)))
         });
+        let mut names = self.names_map();
         if group || ev.from.is_some() {
-            self.names_map().now.clear();
+            names.clear();
+        } else {
+            names.retain(|_, (dn, _)| dn.as_ref() != Some(&ev.dn));
         }
     }
 }
