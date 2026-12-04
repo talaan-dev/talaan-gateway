@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-04
+
 ### Changed
 - crates.io metadata: homepage and categories; the README's install line says the minor version, so it can't go
   stale.

@@ -1,7 +1,7 @@
 [package]
 name = "talaan-gateway"
 description = "Talaan as the login backend for any API gateway (forward auth)"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"

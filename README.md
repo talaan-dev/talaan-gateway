@@ -24,7 +24,7 @@ who may create groups somewhere can't pass a policy with a look-alike group of t
   `[schema] nested_groups` is on.
 - **401** with `WWW-Authenticate: Basic`, **403** (not in a required group), **429** with `Retry-After`.
 - Lockout and rate limits are the same as for LDAP binds. Successful logins are cached (default 30 s) and dropped as
-  soon as the user, their password or one of their groups changes.
+  soon as the user, their password or one of their groups changes. Since 0.6.1 a lockout refuses a cached login too.
 - `X-Forwarded-For` is trusted only from `trusted_proxies`, so set it to your gateway's addresses.
 - Gateways that speak LDAP themselves (Kong `ldap-auth`, APISIX `ldap-auth`, nginx-ldap-auth) need none of this:
   point them at Talaan's LDAP port.
