@@ -13,14 +13,15 @@ All notable changes to this project are documented here. The format follows
   (one header per DN; one empty header for a user in no group, as `Semicolon` gives). The README documents the forms.
 - A bare policy group name (`?group=admins`) is cached for the cache TTL, so a subtree search isn't repeated on every
   lookup. The cache is dropped whenever a group is added, changed, deleted or renamed (a look-alike can appear
-  anywhere). A name is dropped when a user or other non-group event arrives, or when an event names the DN it
-  resolved to. Bounded to 1,024 names: when full, expired names go first, then the one expiring soonest. Names longer
+  anywhere). A user or other non-group event drops names that matched nobody; a name is dropped when an event names
+  the DN it resolved to. Bounded to 1,024 names: when full, expired names go first, then the one expiring soonest. Names longer
   than 255 bytes are not cached.
 
 ### Changed
 - A bare group name that matches several groups is logged as a warning (with the count, not the DNs) rather than an
-  error. Behaviour is unchanged: it still matches nobody. A name matching none is still an error. Both are logged on
-  each lookup that isn't cached: at most once per TTL per name, and on every lookup for a name too long to cache.
+  error. Behaviour is unchanged: it still matches nobody. A name matching none is still an error. Both are logged
+  when a name is looked up rather than served from the cache (normally once per cache TTL per name; also after an
+  eviction, after an event that lands during a lookup, and on every lookup of a name longer than 255 bytes).
 - `GatewayConfig` gained a public field, `group_dns_header`. Build it with `..Default::default()`, as the 0.6.0
   change already requires.
 

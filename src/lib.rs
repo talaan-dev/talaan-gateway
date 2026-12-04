@@ -216,33 +216,50 @@ fn allowed(id: &Identity, form: GroupDnsHeader) -> Response {
         .iter()
         .filter_map(|g| dn::rdn(g).map(|(_, v)| v))
         .collect();
-    let group_dns: Vec<String> = match form {
-        GroupDnsHeader::Semicolon => vec![id.groups.join(";")],
-        GroupDnsHeader::Json => vec![format!(
-            "[{}]",
-            id.groups
-                .iter()
-                .map(|g| json_string(g))
-                .collect::<Vec<_>>()
-                .join(",")
-        )],
-        GroupDnsHeader::Repeated if id.groups.is_empty() => vec![String::new()],
-        GroupDnsHeader::Repeated => id.groups.clone(),
-    };
     let mut r = StatusCode::OK.into_response();
     let fixed = [
         ("x-talaan-user", id.user.clone()),
         ("x-talaan-dn", id.dn.clone()),
         ("x-talaan-groups", names.join(",")),
     ];
-    let dns = group_dns.into_iter().map(|v| ("x-talaan-group-dns", v));
-    for (k, v) in fixed.into_iter().chain(dns) {
+    for (k, v) in fixed {
         // Values with control characters are left out rather than failing the login.
         if let Ok(v) = HeaderValue::from_bytes(v.as_bytes()) {
             r.headers_mut().append(HeaderName::from_static(k), v);
         }
     }
+    for v in group_dns_values(&id.groups, form) {
+        r.headers_mut()
+            .append(HeaderName::from_static("x-talaan-group-dns"), v);
+    }
     r
+}
+
+/// The `X-Talaan-Group-Dns` values for a form. A value HeaderValue rejects (a control character)
+/// is left out; `Repeated` then still emits one empty header, so a client's copy is replaced.
+fn group_dns_values(groups: &[String], form: GroupDnsHeader) -> Vec<HeaderValue> {
+    let value = |v: String| HeaderValue::from_bytes(v.as_bytes()).ok();
+    match form {
+        GroupDnsHeader::Semicolon => value(groups.join(";")).into_iter().collect(),
+        GroupDnsHeader::Json => value(format!(
+            "[{}]",
+            groups
+                .iter()
+                .map(|g| json_string(g))
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+        .into_iter()
+        .collect(),
+        GroupDnsHeader::Repeated => {
+            let mut out: Vec<HeaderValue> =
+                groups.iter().filter_map(|g| value(g.clone())).collect();
+            if out.is_empty() {
+                out.push(HeaderValue::from_static(""));
+            }
+            out
+        }
+    }
 }
 
 /// A JSON string literal (RFC 8259): quotes, backslashes and control characters escaped.

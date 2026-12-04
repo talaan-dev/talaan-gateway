@@ -17,10 +17,12 @@ to Talaan, and lets the request through when Talaan answers 200.
 Name groups by DN: `?group=cn=admins,ou=groups,dc=example,dc=org`. A bare name (`?group=admins`) must be the `cn` of
 exactly one group in the directory. If none match, it matches nobody and Talaan logs an error; if several do, it
 matches nobody and Talaan logs a warning (with the count, not the DNs), so a user who may create groups somewhere
-can't pass a policy with a look-alike group of the same name. The warning is logged on each lookup that isn't cached,
-i.e. at most once per cache TTL per name; names longer than 255 bytes are never cached, so they are logged on every
-lookup. A bare name's result is cached for the cache TTL (at most 1,024 names; the one expiring soonest is dropped
-when full) and dropped when a group changes or is renamed.
+can't pass a policy with a look-alike group of the same name. The warning is logged when a name is looked up rather
+than served from the cache: normally once per cache TTL per name, and also after an eviction, after an event that
+lands during a lookup, and on every lookup of a name longer than 255 bytes. A bare name's result is cached for the
+cache TTL (at most 1,024 names; the one expiring soonest is dropped when full). The cache is dropped when a group is
+added, changed, deleted or renamed; a user or other non-group event drops names that matched nobody; and a name is
+dropped when an event names the DN it resolved to.
 
 - **200** with `X-Talaan-User`, `X-Talaan-Dn`, `X-Talaan-Group-Dns` (the user's group DNs: authorize on these) and
   `X-Talaan-Groups` (comma-separated group names, kept for compatibility; two groups in different branches can share

@@ -789,3 +789,64 @@ fn json_strings_are_escaped() {
         "DEL is not a control character in JSON"
     );
 }
+
+/// A value HeaderValue refuses (a control character) is left out of each form. Repeated still
+/// emits one empty header, so a client's copy is replaced; Semicolon keeps its old behaviour.
+#[test]
+fn group_dns_values_leave_out_what_a_header_cannot_carry() {
+    let bad = "cn=a\u{1}b,dc=x".to_string();
+    let good = "cn=ops,dc=x".to_string();
+    let text = |v: Vec<HeaderValue>| -> Vec<String> {
+        v.iter().map(|v| v.to_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(
+        text(group_dns_values(
+            std::slice::from_ref(&bad),
+            GroupDnsHeader::Repeated
+        )),
+        vec![""]
+    );
+    assert_eq!(
+        text(group_dns_values(
+            &[bad.clone(), good.clone()],
+            GroupDnsHeader::Repeated
+        )),
+        vec![good.clone()],
+        "a bad DN is dropped, the good one kept"
+    );
+    assert!(group_dns_values(std::slice::from_ref(&bad), GroupDnsHeader::Semicolon).is_empty());
+    assert_eq!(
+        text(group_dns_values(&[bad], GroupDnsHeader::Json)),
+        vec![r#"["cn=a\u0001b,dc=x"]"#],
+        "json escapes the control character, so nothing is lost"
+    );
+    assert_eq!(
+        text(group_dns_values(&[], GroupDnsHeader::Repeated)),
+        vec![""]
+    );
+    assert_eq!(
+        text(group_dns_values(&[], GroupDnsHeader::Json)),
+        vec!["[]"]
+    );
+}
+
+/// `json_string` output parses back to the input, for the characters that need care.
+#[test]
+fn json_strings_round_trip_through_a_json_parser() {
+    let tricky = [
+        "cn=a,dc=x",
+        r"cn=a\;b",
+        r"cn=ops\,team\;x",
+        "say \"hi\"",
+        "back\\slash",
+        "tab\there\nnewline",
+        "nul\u{0}and\u{1f}",
+        "del\u{7f}and\u{2028}",
+        "café — 名前 🦀",
+        "",
+    ];
+    for s in tricky {
+        let parsed: String = serde_json::from_str(&json_string(s)).unwrap();
+        assert_eq!(parsed, s, "round trip of {s:?}");
+    }
+}
