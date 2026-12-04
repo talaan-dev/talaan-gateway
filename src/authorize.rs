@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use talaan_core::application::directory::API_ACTOR;
 use talaan_core::{
     Client, DirError, Directory, DirectoryEvent, EventSink, Filter, Principal, Scope, domain::dn,
 };
@@ -86,10 +87,19 @@ const MAX_ENTRIES: usize = 10_000;
 
 /// Recent successful decisions, so a gateway does not cost one Argon2 hash per request.
 /// Only successes are cached, so every failure still counts towards lockout. As an
-/// `EventSink` it forgets a user as soon as their entry or one of their groups changes.
+/// `EventSink` it forgets a user as soon as their entry or one of their groups changes; a lock
+/// kept only in memory (no entry change) is checked on every hit instead (see `authorize`).
 pub struct Cache {
     ttl: Duration,
-    entries: Mutex<HashMap<[u8; 32], (Identity, Instant)>>,
+    entries: Mutex<HashMap<[u8; 32], Cached>>,
+}
+
+/// A cached decision: who, until when, and whether a hit must pass the login guards (a user
+/// or the configured admin; not the API token, which never goes through a bind).
+struct Cached {
+    id: Identity,
+    until: Instant,
+    guarded: bool,
 }
 
 impl Cache {
@@ -114,31 +124,38 @@ impl Cache {
         h.finalize().into()
     }
 
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], (Identity, Instant)>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Cached>> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn get(&self, k: &[u8; 32]) -> Option<Identity> {
+    fn get(&self, k: &[u8; 32]) -> Option<(Identity, bool)> {
         self.map()
             .get(k)
-            .filter(|(_, until)| Instant::now() < *until)
-            .map(|(id, _)| id.clone())
+            .filter(|c| Instant::now() < c.until)
+            .map(|c| (c.id.clone(), c.guarded))
     }
 
-    fn put(&self, k: [u8; 32], id: Identity) {
+    fn put(&self, k: [u8; 32], id: Identity, guarded: bool) {
         if self.ttl.is_zero() {
             return;
         }
         let now = Instant::now();
         let mut m = self.map();
         if m.len() >= MAX_ENTRIES {
-            m.retain(|_, (_, until)| now < *until);
+            m.retain(|_, c| now < c.until);
             if m.len() >= MAX_ENTRIES {
                 // shortcut: wholesale clear instead of LRU; fine until a gateway fronts >10k live logins per TTL.
                 m.clear();
             }
         }
-        m.insert(k, (id, now + self.ttl));
+        m.insert(
+            k,
+            Cached {
+                id,
+                until: now + self.ttl,
+                guarded,
+            },
+        );
     }
 }
 
@@ -146,7 +163,7 @@ impl EventSink for Cache {
     fn publish(&self, ev: &DirectoryEvent) {
         let hit = |d: &String| *d == ev.dn || ev.from.as_ref() == Some(d);
         self.map()
-            .retain(|_, (id, _)| !hit(&id.dn) && !id.groups.iter().any(hit));
+            .retain(|_, c| !hit(&c.id.dn) && !c.id.groups.iter().any(hit));
     }
 }
 
@@ -162,10 +179,19 @@ pub fn authorize(
 ) -> Result<Identity, DirError> {
     dir.throttle(client)?;
     let key = Cache::key(header, policy);
-    if let Some(id) = cache.get(&key) {
+    if let Some((id, guarded)) = cache.get(&key) {
+        // A lock kept only in memory changes no entry, so it never evicts this: a follower that
+        // can't reach the writer, or the configured admin (never locked by a write). Ask the
+        // guards, as a login would before its password check.
+        if guarded {
+            dir.check_login_guards(client, &id.dn)?;
+        }
         return Ok(id);
     }
-    let id = match dir.authenticate_http(client, header)? {
+    let principal = dir.authenticate_http(client, header)?;
+    // The API token never goes through a bind, so a lock on its actor name must not refuse it.
+    let guarded = !matches!(&principal, Principal::Admin(d) if d == API_ACTOR);
+    let id = match principal {
         Principal::Anonymous => return Err(DirError::InvalidCredentials),
         Principal::User(d) => identity(dir, &d)?,
         // The admin and the API token are not entries and belong to no groups.
@@ -184,7 +210,7 @@ pub fn authorize(
     if !policy.admits(&wanted, &id.groups) {
         return Err(DirError::InsufficientAccess);
     }
-    cache.put(key, id.clone());
+    cache.put(key, id.clone(), guarded);
     Ok(id)
 }
 

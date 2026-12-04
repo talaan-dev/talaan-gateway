@@ -9,6 +9,14 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - crates.io metadata: homepage and categories; the README's install line says the minor version, so it can't go
   stale.
+- talaan-core 0.4.17.
+
+### Fixed
+- A cached decision now honours a lock kept only in memory: on every cache hit the gateway asks the login guards
+  (`Directory::check_login_guards`) and answers 429 while the address or the account is locked. Before, such a
+  lock evicted nothing, so a replica or follower that can't reach the writer, or the configured admin (never locked
+  by a write), kept passing on a cached decision until its TTL ran out. API-token decisions aren't guard-checked:
+  the token never binds, so failed binds against its actor name can't lock it out.
 
 ## [0.6.0] - 2026-12-04
 

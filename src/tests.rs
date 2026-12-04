@@ -8,6 +8,7 @@ use tower::ServiceExt;
 const SUFFIX: &str = "dc=example,dc=org";
 const ALICE: &str = "uid=alice,ou=people,dc=example,dc=org";
 const ADMINS: &str = "cn=admins,ou=groups,dc=example,dc=org";
+const TOKEN: &str = "gateway-test-api-token-0123456789";
 
 struct World {
     dir: Arc<Directory>,
@@ -21,6 +22,12 @@ fn world(ttl: Duration) -> World {
 
 /// `enforce`: must change at next login enforced (talaan-core 0.4.11).
 fn world_enforced(ttl: Duration, enforce: bool) -> World {
+    world_with(ttl, enforce, false)
+}
+
+/// `replica`: a read-only member that can't write, so a lockout stays in its memory (as on a
+/// follower that can't reach the writer): no entry changes, so no event reaches the cache.
+fn world_with(ttl: Duration, enforce: bool, replica: bool) -> World {
     let tmp = tempfile::tempdir().unwrap();
     let store = talaan_store_redb::RedbStore::open(&tmp.path().join("t.redb")).unwrap();
     let cache = Arc::new(Cache::new(ttl));
@@ -32,7 +39,8 @@ fn world_enforced(ttl: Duration, enforce: bool) -> World {
         "adminpw",
     )
     .unwrap()
-    .with_enforce_must_change(enforce);
+    .with_enforce_must_change(enforce)
+    .with_api_token(Some(TOKEN.into()));
     dir.bootstrap(&[SUFFIX.to_string()]).unwrap();
     let root = Principal::Admin("cn=test".into());
     dir.add(
@@ -53,6 +61,11 @@ fn world_enforced(ttl: Duration, enforce: bool) -> World {
             .with("member", &[ALICE]),
     )
     .unwrap();
+    let dir = if replica {
+        dir.read_only("ldap://primary.example.org".into())
+    } else {
+        dir
+    };
     World {
         dir: Arc::new(dir),
         cache,
@@ -362,4 +375,46 @@ async fn a_pending_password_change_is_refused_or_redirected() {
             .status(),
         StatusCode::OK
     );
+}
+
+/// Locks that live only in memory change no entry, so they never evict a cached decision: a
+/// hit asks the login guards instead (a follower that can't reach the writer; the admin).
+#[test]
+fn a_lock_kept_in_memory_refuses_a_cached_decision() {
+    let c = Client::default();
+    let any = policy(&[], false);
+    let fail_until_locked = |w: &World, dn: &str| {
+        for _ in 0..5 {
+            let _ = w.dir.bind(&c, dn, "wrong");
+        }
+    };
+
+    // A user on a member that can't write: the lock stays in this member's memory.
+    let w = world_with(Duration::from_secs(60), false, true);
+    let alice = basic("alice", "secret");
+    assert!(authorize(&w.dir, &w.cache, &c, &alice, &any).is_ok());
+    fail_until_locked(&w, ALICE);
+    assert!(
+        matches!(
+            authorize(&w.dir, &w.cache, &c, &alice, &any),
+            Err(DirError::Throttled { .. })
+        ),
+        "the cached decision for a locked user must not pass"
+    );
+
+    // The configured admin: never locked by a write, only in memory.
+    let w = world(Duration::from_secs(60));
+    let admin = basic("cn=admin,dc=example,dc=org", "adminpw");
+    assert!(authorize(&w.dir, &w.cache, &c, &admin, &any).is_ok());
+    fail_until_locked(&w, "cn=admin,dc=example,dc=org");
+    assert!(matches!(
+        authorize(&w.dir, &w.cache, &c, &admin, &any),
+        Err(DirError::Throttled { .. })
+    ));
+
+    // The API token never binds: failed binds as its actor name don't refuse it.
+    let token = format!("Bearer {TOKEN}");
+    assert!(authorize(&w.dir, &w.cache, &c, &token, &any).is_ok());
+    fail_until_locked(&w, talaan_core::application::directory::API_ACTOR);
+    assert!(authorize(&w.dir, &w.cache, &c, &token, &any).is_ok());
 }
