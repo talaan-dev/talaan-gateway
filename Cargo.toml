@@ -12,7 +12,7 @@ readme = "README.md"
 keywords = ["ldap", "directory", "talaan", "gateway", "forward-auth"]
 
 [dependencies]
-talaan-core = "0.4.11"
+talaan-core = "0.4.17"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
 sha2 = "0.11.2"
 tokio = { version = "1.54.1", features = ["rt"] }
