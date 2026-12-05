@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-05
+
 ### Security
 
 - A user or DN that a header can't carry (a control character or DEL) is now refused (403) instead of being
