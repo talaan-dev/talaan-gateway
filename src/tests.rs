@@ -785,13 +785,13 @@ fn json_strings_are_escaped() {
     assert_eq!(json_string("café"), "\"café\"", "non-ASCII is kept as is");
     assert_eq!(
         json_string("a\u{7f}b"),
-        "\"a\u{7f}b\"",
-        "DEL is not a control character in JSON"
+        r#""a\u007fb""#,
+        "DEL is escaped: valid JSON, and a header value can't carry it"
     );
 }
 
-/// A value HeaderValue refuses (a control character) is left out of each form. Repeated still
-/// emits one empty header, so a client's copy is replaced; Semicolon keeps its old behaviour.
+/// A value HeaderValue refuses (a control character) is left out of each form, and each form still
+/// emits a header, so a client's copy is replaced.
 #[test]
 fn group_dns_values_leave_out_what_a_header_cannot_carry() {
     let bad = "cn=a\u{1}b,dc=x".to_string();
@@ -814,7 +814,22 @@ fn group_dns_values_leave_out_what_a_header_cannot_carry() {
         vec![good.clone()],
         "a bad DN is dropped, the good one kept"
     );
-    assert!(group_dns_values(std::slice::from_ref(&bad), GroupDnsHeader::Semicolon).is_empty());
+    assert_eq!(
+        text(group_dns_values(
+            std::slice::from_ref(&bad),
+            GroupDnsHeader::Semicolon
+        )),
+        vec![""],
+        "semicolon still sends the header, empty"
+    );
+    assert_eq!(
+        text(group_dns_values(
+            &[good.clone(), bad.clone(), good.clone()],
+            GroupDnsHeader::Semicolon
+        )),
+        vec![format!("{good};{good}")],
+        "semicolon drops only the bad DN"
+    );
     assert_eq!(
         text(group_dns_values(&[bad], GroupDnsHeader::Json)),
         vec![r#"["cn=a\u0001b,dc=x"]"#],
@@ -848,5 +863,41 @@ fn json_strings_round_trip_through_a_json_parser() {
     for s in tricky {
         let parsed: String = serde_json::from_str(&json_string(s)).unwrap();
         assert_eq!(parsed, s, "round trip of {s:?}");
+    }
+}
+
+/// A control character in the user or DN refuses (403) rather than sending a 200 without them; a
+/// bad group (a control character or DEL) is left out of each header, and every header is sent.
+#[test]
+fn allowed_with_a_control_character() {
+    use crate::authorize::Identity;
+    let id = |user: &str, dn: &str, groups: &[&str]| Identity {
+        user: user.into(),
+        dn: dn.into(),
+        groups: groups.iter().map(|g| g.to_string()).collect(),
+    };
+    for bad in [
+        id("a\u{1}b", "uid=ab,dc=x", &[]),
+        id("ab", "uid=a\u{7f}b,dc=x", &[]),
+    ] {
+        assert_eq!(
+            allowed(&bad, GroupDnsHeader::Semicolon).status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let groups = ["cn=a\u{1}b,dc=x", "cn=c\u{7f}d,dc=x", "cn=ops,dc=x"];
+    for (form, dns) in [
+        (GroupDnsHeader::Semicolon, "cn=ops,dc=x"),
+        (
+            GroupDnsHeader::Json,
+            r#"["cn=a\u0001b,dc=x","cn=c\u007fd,dc=x","cn=ops,dc=x"]"#,
+        ),
+    ] {
+        let r = allowed(&id("ab", "uid=ab,dc=x", &groups), form);
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["x-talaan-user"], "ab");
+        assert_eq!(r.headers()["x-talaan-groups"], "ops");
+        assert_eq!(r.headers().get_all("x-talaan-group-dns").iter().count(), 1);
+        assert_eq!(r.headers()["x-talaan-group-dns"], dns);
     }
 }
