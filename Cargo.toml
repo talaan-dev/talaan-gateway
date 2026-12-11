@@ -12,7 +12,7 @@ readme = "README.md"
 keywords = ["ldap", "directory", "talaan", "gateway", "forward-auth"]
 
 [dependencies]
-talaan-core = "0.4.17"
+talaan-core = "0.4.23"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
 sha2 = "0.11.2"
 tokio = { version = "1.54.1", features = ["rt"] }
@@ -21,7 +21,7 @@ tracing = "0.1.44"
 [dev-dependencies]
 base64 = "0.23.1"
 serde_json = "1.0.154"
-talaan-store-redb = "0.4.0"
+talaan-store-redb = "0.4.4"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 tower = { version = "0.5", features = ["util"] }
